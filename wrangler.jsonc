@@ -1,0 +1,54 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	// Worker name; it becomes part of the workers.dev URL, so hyphens, not underscores.
+	"name": "cf-ai-domain-onboarding",
+	"main": "src/server.ts",
+	// Pins the runtime behaviour to this date (matches the installed local runtime).
+	"compatibility_date": "2026-12-17",
+	"compatibility_flags": ["nodejs_compat"],
+	"upload_source_maps": true,
+
+	// The React UI is served as static files. Requests to /agents/* and /api/*
+	// always run the Worker first, so they go through the session checks.
+	"assets": {
+		"run_worker_first": ["/agents/*", "/api/*"]
+	},
+
+	// Workers AI. It has no local version: even `vite dev` calls the real service,
+	// so every call goes through the AI Gateway and the daily cap in code.
+	"ai": { "binding": "AI", "remote": true },
+
+	"durable_objects": {
+		"bindings": [
+			// One chat agent per visitor, named after their session ID.
+			{ "name": "DomainAgent", "class_name": "DomainAgent" },
+			// A single counter object for the global daily model-call cap.
+			{ "name": "UsageLimiter", "class_name": "UsageLimiter" }
+		]
+	},
+	// Both classes store their data in SQLite (required for new Durable Object classes).
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["DomainAgent", "UsageLimiter"] }],
+
+	// Approximate per-location limits; the period must be 10 or 60 seconds.
+	"ratelimits": [
+		// Chat messages per session per minute (checked inside the agent).
+		{ "name": "SESSION_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+		// New sessions and connections per IP per minute (checked in the Worker).
+		{ "name": "IP_RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }
+	],
+
+	// Non-secret settings. SESSION_SECRET is a secret: .dev.vars locally,
+	// `wrangler secret put SESSION_SECRET` in production. Never put it here.
+	"vars": {
+		"AI_GATEWAY_ID": "cf-ai-domain-onboarding",
+		"MODEL_ID": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		"DAILY_MODEL_CALL_CAP": "300",
+		"SAAS_CNAME_TARGET": "edge.saas-demo.example",
+		// Comma-separated origins allowed to open the WebSocket.
+		// The workers.dev origin is added at the deploy step, once the URL is known.
+		"ALLOWED_ORIGINS": "http://localhost:5173"
+	},
+
+	// Workers Logs. Our logs hold hostnames and outcomes only (see src/log.ts).
+	"observability": { "enabled": true }
+}

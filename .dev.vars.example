@@ -1,0 +1,4 @@
+# Copy the variable names below into .dev.vars (git-ignored). Never commit real values.
+# Generate the local secret without printing it:
+#   printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 32)" > .dev.vars
+SESSION_SECRET=

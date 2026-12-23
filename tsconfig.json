@@ -1,0 +1,17 @@
+{
+	// Worker, Durable Objects and tests (Workers runtime types, no DOM).
+	"compilerOptions": {
+		"target": "es2024",
+		"lib": ["es2024"],
+		"module": "es2022",
+		"moduleResolution": "bundler",
+		"types": ["./worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"],
+		"strict": true,
+		"noEmit": true,
+		"isolatedModules": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true
+	},
+	"include": ["src", "test", "vite.config.ts", "vitest.config.ts"],
+	"exclude": ["src/client"]
+}

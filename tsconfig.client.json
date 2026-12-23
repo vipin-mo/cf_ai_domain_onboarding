@@ -1,0 +1,17 @@
+{
+	// Browser code (DOM types, React JSX).
+	"compilerOptions": {
+		"target": "es2024",
+		"lib": ["es2024", "DOM", "DOM.Iterable"],
+		"module": "es2022",
+		"moduleResolution": "bundler",
+		"jsx": "react-jsx",
+		"types": [],
+		"strict": true,
+		"noEmit": true,
+		"isolatedModules": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true
+	},
+	"include": ["src/client", "src/shared.ts"]
+}
