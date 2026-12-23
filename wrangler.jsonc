@@ -5,7 +5,9 @@
 	"main": "src/server.ts",
 	// Pins the runtime behaviour to this date (matches the installed local runtime).
 	"compatibility_date": "2026-12-17",
-	"compatibility_flags": ["nodejs_compat"],
+	// fetch_redirect_error allows fetch(..., { redirect: "error" }); the DNS module
+	// uses it so a redirect from the DNS-over-HTTPS endpoint is never followed.
+	"compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
 	"upload_source_maps": true,
 
 	// The React UI is served as static files. Requests to /agents/* and /api/*
