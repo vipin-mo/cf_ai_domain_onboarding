@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { expect, it } from "vitest";
 
-it("answers 404 while no routes exist", async () => {
+it("answers 404 for a path that is not a route", async () => {
 	const response = await exports.default.fetch("https://example.com/agents/domain-agent/x");
 	expect(response.status).toBe(404);
 });
