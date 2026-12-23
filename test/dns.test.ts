@@ -214,10 +214,22 @@ describe("overall outcome", () => {
 		expect((await check(cnameRoute, txtRoute)).outcome).toBe(expected);
 	});
 
-	it("records the hostname and check time", async () => {
+	it("records what it checked: hostname, normalized target, token and time", async () => {
 		const result = await check(GOOD_CNAME, GOOD_TXT, { now: () => 1_234 });
 		expect(result.hostname).toBe(HOST);
+		expect(result.cnameTarget).toBe(TARGET);
+		expect(result.token).toBe(FAKE_TOKEN);
 		expect(result.checkedAt).toBe(1_234);
+	});
+
+	it("records the target normalized, as compared", async () => {
+		const doh = fakeDoh({ [`${HOST} CNAME`]: GOOD_CNAME, [`${VERIFY} TXT`]: GOOD_TXT });
+		const result = await checkDns(
+			HOST,
+			{ cnameTarget: "Edge.Saas-Demo.Example.", token: FAKE_TOKEN },
+			{ fetch: doh.fetch },
+		);
+		expect(result.cnameTarget).toBe(TARGET);
 	});
 });
 

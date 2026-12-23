@@ -70,6 +70,11 @@ declare const checkResultBrand: unique symbol;
 
 export type CheckResult = {
 	readonly hostname: string;
+	// What was checked: the store only accepts a result whose token and target are
+	// still the domain's current ones (a check started before a re-plan can't validate).
+	// Both are our own values, not DNS data.
+	readonly cnameTarget: string; // normalized
+	readonly token: string;
 	readonly checkedAt: number;
 	readonly outcome: "pass" | "fail" | "lookup_failed";
 	readonly cname: RecordCheck;
@@ -184,6 +189,8 @@ export async function checkDns(
 
 	const result = Object.freeze({
 		hostname,
+		cnameTarget: target,
+		token: expected.token,
 		checkedAt: (options.now ?? Date.now)(),
 		outcome,
 		cname,
