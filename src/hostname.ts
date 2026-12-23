@@ -62,7 +62,6 @@ export function validateHostname(input: string): HostnameResult {
 	if (colons === 1) return fail("port"); // shop.acme.com:8080
 
 	host = host.toLowerCase();
-	if (host.endsWith(".")) host = host.slice(0, -1); // strip exactly one trailing dot
 
 	for (const ch of host) {
 		const isAscii = ch.charCodeAt(0) < 128;
@@ -73,16 +72,19 @@ export function validateHostname(input: string): HostnameResult {
 	// The runtime's URL parser implements the standard conversion (IDNA/UTS 46).
 	// Characters that could change the meaning of the URL (/ : @ * [ ]) were rejected above.
 	if (/[^\x00-\x7f]/.test(host)) {
-		let converted: string;
 		try {
-			converted = new URL(`http://${host}`).hostname;
+			host = new URL(`http://${host}`).hostname;
 		} catch {
 			return fail("invalid_characters");
 		}
 		// The conversion can produce something that isn't a plain hostname
-		// (for example full-width digits become an IPv4 address). Check it again.
-		return checkAsciiHostname(converted);
+		// (for example full-width digits become an IPv4 address); checkAsciiHostname
+		// below checks the converted form again.
 	}
+
+	// Strip exactly one trailing dot. This runs after the conversion because
+	// non-ASCII full stops (。．｡) only become "." during it.
+	if (host.endsWith(".")) host = host.slice(0, -1);
 
 	return checkAsciiHostname(host);
 }

@@ -22,6 +22,9 @@ describe("accepted hostnames", () => {
 		["bücher.example.com", "xn--bcher-kva.example.com"], // punycode
 		["SHOP.MÜNCHEN.de", "shop.xn--mnchen-3ya.de"], // case-folded, then punycode
 		["xn--bcher-kva.example.com", "xn--bcher-kva.example.com"], // already punycode
+		["shop.acme.com。", "shop.acme.com"], // ideographic full stop as the trailing dot
+		["shop.acme.com．", "shop.acme.com"], // full-width full stop as the trailing dot
+		["bücher.example.com.", "xn--bcher-kva.example.com"], // trailing dot plus punycode
 	])("%s -> %s", (input, expected) => {
 		expect(validateHostname(input)).toEqual({ ok: true, hostname: expected });
 	});
@@ -50,6 +53,8 @@ describe("rejected hostnames", () => {
 		["shop-.acme.com", "invalid_label"],
 		["shop..acme.com", "invalid_label"],
 		["shop.acme.com..", "invalid_label"], // only one trailing dot is stripped
+		["shop.acme.com.。", "invalid_label"], // still only one, whatever kind of dot
+		["shop.acme.com。。", "invalid_label"],
 		[`${"a".repeat(64)}.acme.com`, "invalid_label"], // label over 63
 		[name254, "too_long"],
 		["x".repeat(1001), "too_long"],
