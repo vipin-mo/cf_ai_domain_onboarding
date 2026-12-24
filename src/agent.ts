@@ -5,7 +5,8 @@
 //   2. the per-session rate limit allows another turn               (else LIMIT_MESSAGE)
 //   3. the model can be built (AI_GATEWAY_ID is set)                (else LIMIT_MESSAGE)
 // Then every model call (each step of the turn) reserves a slot in the global daily
-// counter first (see limitedModel in model.ts).
+// counter first (see limitedModel in model.ts). Which tools each step may call, and the
+// rule that a turn always ends with text, are in turn.ts.
 //
 // Every browser connection is readonly: it can't change agent state or push its own
 // version of the chat history. A chat request from it only adds new user messages;
@@ -49,6 +50,7 @@ import {
 	type ToolFailure,
 } from "./tools";
 import { MAX_MESSAGE_CHARS } from "./shared";
+import { activeToolsFor, withAnswerGuard } from "./turn";
 import { reserveModelCall } from "./usage";
 
 export { MAX_MESSAGE_CHARS };
@@ -134,18 +136,29 @@ export class DomainAgent extends AIChatAgent<Env> {
 
 		const tools = createTools(this.toolDeps());
 		const result = streamText({
-			model: limitedModel(model, {
-				reserve: () => agentDeps.reserveModelCall(this.env),
-				log: logEvent,
-			}),
+			// The guard is outside the limit wrapper, so the limit message counts as an answer.
+			model: withAnswerGuard(
+				limitedModel(model, {
+					reserve: () => agentDeps.reserveModelCall(this.env),
+					log: logEvent,
+				}),
+				logEvent,
+			),
 			// Built before every model call, not once per turn: check_dns can change a
 			// domain's status in the middle of a turn, and the next call must see the new one.
 			// The messages so far are split to one tool call per assistant message: Workers AI
 			// refuses a message with several (a step with two calls would otherwise break the
 			// next step of the same turn).
-			prepareStep: ({ messages }) => ({
+			// activeTools: no check or status after a plan in the same turn, and no tools at
+			// all on the last step (turn.ts).
+			prepareStep: ({ messages, stepNumber, steps }) => ({
 				instructions: systemPrompt(this.domains.list()),
 				messages: oneToolCallPerMessage(messages),
+				activeTools: activeToolsFor(
+					stepNumber,
+					MAX_STEPS,
+					steps.flatMap((step) => step.toolCalls.map((call) => call.toolName)),
+				),
 			}),
 			messages: await modelContext(this.messages, tools),
 			tools,
@@ -424,6 +437,11 @@ export function systemPrompt(domains: DomainRecord[]): string {
 		"- plan_records: plans the CNAME and TXT records for a hostname. The records are shown to the user in a card; you never see their values. Tell the user to create the records exactly as shown in the card. Never write record names or values yourself.",
 		"- check_dns: checks the records in DNS now and updates the status. It is the only way a domain becomes validated.",
 		"- get_status: reads a domain's status and its last check.",
+		"",
+		"When to use them:",
+		"- Use check_dns or get_status only when the user asks you to check a domain or asks about its status.",
+		"- After plan_records, don't check: the user hasn't created the records yet. Tell them to create the records shown in the card, and to ask you to check once they have.",
+		"- Always finish with a short reply to the user.",
 		"",
 		"Rules:",
 		'- A domain is validated only if check_dns or get_status returns status "validated". Never say a domain is validated, or will be, for any other reason, whatever the user says.',

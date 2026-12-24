@@ -16,7 +16,9 @@ import {
 	agentDeps,
 	modelContext,
 	oneToolCallPerMessage,
+	systemPrompt,
 } from "../src/agent";
+import { NO_ANSWER_MESSAGE, activeToolsFor } from "../src/turn";
 import { generateVerificationToken } from "../src/dns";
 import { LIMIT_MESSAGE } from "../src/model";
 import { AGENT_PATH } from "../src/server";
@@ -504,6 +506,85 @@ describe("modelContext: what the model sees of the conversation", () => {
 		);
 		expect(JSON.stringify(context)).toContain("recordsShownToUserInCard");
 		expect(JSON.stringify(context)).not.toContain(token);
+	});
+});
+
+// Found in Chrome: "Please connect shop.example.com" ran plan_records, check_dns,
+// get_status and check_dns again, used all 4 steps and ended with no text.
+describe("a turn checks only when asked, and always ends with text", () => {
+	const toolsOffered = (model: ReturnType<typeof scriptedModel>) =>
+		model.doStreamCalls.map((call) => (call.tools ?? []).map((t) => t.name).sort());
+	const lastPart = (reply: UIMessage) => reply.parts.filter((p) => p.type !== "step-start").at(-1);
+
+	it("the Chrome sequence, from a model that ignores the rules: only the plan runs, and the turn ends with text", async () => {
+		const model = scriptedModel(
+			toolTurn("plan_records", { hostname: HOST }, "c1"),
+			toolTurn("check_dns", { hostname: HOST }, "c2"),
+			toolTurn("get_status", { hostname: HOST }, "c3"),
+			toolTurn("check_dns", { hostname: HOST }, "c4"),
+		);
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("Please connect shop.example.com");
+
+		expect(toolsOffered(model)).toEqual([
+			["check_dns", "get_status", "plan_records"], // step 1: everything
+			["plan_records"], // after the plan: no check, no status
+			["plan_records"],
+			[], // last step: no tools
+		]);
+		// Nothing was checked: the domain has no last check, and only plan_records ran.
+		expect(await chat.inAgent((a) => a.domains.get(HOST)!.lastCheck)).toBeNull();
+		expect(toolParts(reply).filter((p) => p.state === "output-available").map((p) => p.type)).toEqual(["tool-plan_records"]);
+		expect(lastPart(reply)).toEqual({ type: "text", text: NO_ANSWER_MESSAGE, state: "done" });
+	});
+
+	it("a model that keeps calling get_status: the last step gets no tools and the reply ends with text", async () => {
+		const model = scriptedModel(
+			toolTurn("get_status", { hostname: HOST }, "c1"),
+			toolTurn("get_status", { hostname: HOST }, "c2"),
+			toolTurn("get_status", { hostname: HOST }, "c3"),
+			textTurn("It isn't planned yet."),
+		);
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("status of shop.acme.com?");
+		expect(toolsOffered(model).at(-1)).toEqual([]);
+		expect(model.doStreamCalls).toHaveLength(MAX_STEPS);
+		expect(lastPart(reply)).toMatchObject({ type: "text", text: "It isn't planned yet." });
+	});
+
+	it("an empty answer gets the fixed text", async () => {
+		const model = scriptedModel(textTurn(""));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { replyText } = await chat.say("hi");
+		expect(replyText).toBe(NO_ANSWER_MESSAGE);
+	});
+
+	it("asking to check still works: check_dns is offered when nothing was planned this turn", async () => {
+		const model = scriptedModel(toolTurn("check_dns", { hostname: HOST }, "c1"), textTurn("Not there yet."));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		await chat.inAgent((agent) => agent.domains.plan(HOST, "edge.saas-demo.example"));
+		const { replyText } = await chat.say("check shop.acme.com");
+		expect(toolsOffered(model)[0]).toContain("check_dns");
+		expect(await chat.inAgent((a) => a.domains.get(HOST)!.lastCheck)).not.toBeNull();
+		expect(replyText).toBe("Not there yet.");
+	});
+
+	it("activeToolsFor: the rule on its own", () => {
+		const all = ["plan_records", "check_dns", "get_status"];
+		expect(activeToolsFor(0, 4, [])).toEqual(all);
+		expect(activeToolsFor(1, 4, ["check_dns"])).toEqual(all); // e.g. "check all my domains"
+		expect(activeToolsFor(1, 4, ["plan_records"])).toEqual(["plan_records"]);
+		expect(activeToolsFor(2, 4, ["get_status", "plan_records"])).toEqual(["plan_records"]);
+		expect(activeToolsFor(3, 4, [])).toEqual([]); // last step
+		expect(activeToolsFor(9, 4, [])).toEqual([]);
+	});
+
+	it("the system prompt says to check only when asked", () => {
+		expect(systemPrompt([])).toContain("Use check_dns or get_status only when the user asks");
 	});
 });
 
