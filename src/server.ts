@@ -10,7 +10,6 @@
 // Durable Object from the URL and would expose every Durable Object binding.
 import { AIChatAgent } from "@cloudflare/ai-chat";
 import { getAgentByName } from "agents";
-import { DurableObject } from "cloudflare:workers";
 import { createSession, readSecret, verifySession } from "./session";
 
 // The chat agent: one Durable Object per visitor, named after the session id. Filled in from step 7.
@@ -21,8 +20,8 @@ export class DomainAgent extends AIChatAgent<Env> {
 	}
 }
 
-// Global daily model-call counter. Filled in at step 7.
-export class UsageLimiter extends DurableObject<Env> {}
+// The Durable Object classes must be exported from the entry point.
+export { UsageLimiter } from "./usage";
 
 export const AGENT_PATH = "/agents/session";
 
