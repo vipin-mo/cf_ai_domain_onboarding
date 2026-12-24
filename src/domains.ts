@@ -24,7 +24,7 @@ import {
 	type DnsOptions,
 	type RecordOutcome,
 } from "./dns";
-import { validateHostname } from "./hostname";
+import { isValidCnameTarget, validateHostname } from "./hostname";
 
 export const MAX_DOMAINS = 3; // per session (one agent = one session)
 
@@ -95,11 +95,14 @@ export class DomainStore {
 	}
 
 	// Plans the records for a hostname, or returns the existing plan unchanged
-	// (same token), so asking twice never invalidates records the user already added.
+	// (same token AND same stored target, even if a different target is passed now),
+	// so asking twice never invalidates records the user already added.
 	plan(hostname: string, cnameTarget: string, now: number = Date.now()): PlanResult {
 		requireCanonical(hostname);
+		// The target may be written DNS-style (trailing dot, any case); after that it must
+		// be a valid DNS name. Two labels are allowed here (a CNAME may point to an apex).
 		const target = normalizeDnsName(cnameTarget);
-		requireCanonical(target);
+		if (!isValidCnameTarget(target)) throw new TypeError("Invalid CNAME target");
 		if (hostname.length > MAX_VERIFIABLE_HOSTNAME_LENGTH) return { ok: false, reason: "too_long_to_verify" };
 
 		const existing = this.get(hostname);

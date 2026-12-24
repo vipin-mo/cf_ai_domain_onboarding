@@ -122,9 +122,44 @@ describe("plan", () => {
 		},
 	);
 
-	it("throws for an invalid CNAME target", async () => {
+	it("accepts a two-label (apex) CNAME target: a CNAME may point to an apex", async () => {
 		await withStore((store) => {
-			expect(() => store.plan(A, "not a hostname")).toThrow(TypeError);
+			expect(store.plan(A, "saas-demo.example")).toMatchObject({
+				ok: true,
+				domain: { cnameTarget: "saas-demo.example" },
+			});
+		});
+	});
+
+	it.each([
+		"not a hostname",
+		"",
+		"localhost", // one label
+		"edge.saas-demo.example..", // only one trailing dot is normalized away
+		"192.0.2.1", // an IP address
+		"-edge.saas-demo.example",
+		"bücher.example", // config must be punycode
+	])("throws for an invalid CNAME target: %j", async (target) => {
+		await withStore((store) => {
+			expect(() => store.plan(A, target)).toThrow(TypeError);
+			expect(store.list()).toEqual([]);
+		});
+	});
+
+	it("re-planning with a different target keeps the stored target and token", async () => {
+		await withStore(async (store) => {
+			const first = planned(store); // target: edge.saas-demo.example
+			const again = store.plan(A, "edge2.saas-demo.example", 999);
+			expect(again).toEqual({ ok: true, domain: first, created: false });
+			expect(store.get(A)).toEqual(first);
+
+			// Checks keep using what the user was told: the stored target validates...
+			const result = await store.checkAndRecord(A, { fetch: fakeDns(correctRecords(first)) });
+			expect(result).toMatchObject({ recorded: true, domain: { cnameTarget: TARGET, status: "validated" } });
+			// ...and records pointing at the new target are a mismatch, not a pass.
+			const moved = { [A]: { cname: "edge2.saas-demo.example", txt: `saas-verify=${first.token}` } };
+			const later = await store.checkAndRecord(A, { fetch: fakeDns(moved), now: () => Date.now() + 1 });
+			expect(later).toMatchObject({ recorded: true, domain: { status: "pending", lastCheck: { cname: "mismatch" } } });
 		});
 	});
 });

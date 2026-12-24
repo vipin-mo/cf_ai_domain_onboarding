@@ -43,6 +43,9 @@ const MAX_INPUT_LENGTH = 1000; // refuse to process anything absurdly long
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 // ASCII characters allowed anywhere in a hostname (non-ASCII is handled by punycode).
 const ALLOWED_ASCII = /^[a-z0-9.-]$/;
+// A numeric (or hex-looking) last label is never a real top-level domain: it means an
+// IPv4 address, including odd forms such as 0x7f.1 or 127.1.
+const NUMERIC_LAST_LABEL = /^(?:\d+|0x[0-9a-f]*)$/;
 
 function fail(error: HostnameError): HostnameResult {
 	return { ok: false, error, message: HOSTNAME_ERROR_MESSAGES[error] };
@@ -92,14 +95,24 @@ export function validateHostname(input: string): HostnameResult {
 function checkAsciiHostname(host: string): HostnameResult {
 	if (host.length > MAX_HOSTNAME_LENGTH) return fail("too_long");
 	const labels = host.split(".");
-	// A numeric last label is never a real top-level domain: this catches
-	// IPv4 addresses, including odd forms such as 0x7f.1 or 127.1.
-	const last = labels[labels.length - 1] ?? "";
-	if (/^(?:\d+|0x[0-9a-f]*)$/.test(last)) return fail("ip_address");
+	if (NUMERIC_LAST_LABEL.test(labels[labels.length - 1] ?? "")) return fail("ip_address");
 	if (!labels.every((label) => LABEL.test(label))) return fail("invalid_label");
 	if (labels.length === 1) return fail("single_label");
 	// Two labels (acme.com) is always a root domain or a public suffix.
 	// Deeper roots like acme.co.uk are caught later by an SOA lookup.
 	if (labels.length === 2) return fail("apex");
 	return { ok: true, hostname: host };
+}
+
+// A CNAME target: our own configured value (SAAS_CNAME_TARGET), not user input.
+// It must already be canonical: lowercase ASCII (punycode), no trailing dot, valid
+// labels, at most 253 characters, not an IP address, at least two labels.
+// Unlike customer hostnames, two labels (an apex such as saas-demo.example) are fine:
+// a CNAME can't sit AT an apex, but it can point TO one.
+export function isValidCnameTarget(name: string): boolean {
+	if (name.length === 0 || name.length > MAX_HOSTNAME_LENGTH) return false;
+	const labels = name.split(".");
+	if (labels.length < 2) return false;
+	if (NUMERIC_LAST_LABEL.test(labels[labels.length - 1] ?? "")) return false;
+	return labels.every((label) => LABEL.test(label));
 }

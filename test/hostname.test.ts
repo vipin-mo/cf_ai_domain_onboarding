@@ -1,7 +1,7 @@
 // Runs inside the Workers runtime, so the punycode conversion is the same
 // URL implementation that production uses.
 import { describe, expect, it } from "vitest";
-import { validateHostname, type HostnameError } from "../src/hostname";
+import { isValidCnameTarget, validateHostname, type HostnameError } from "../src/hostname";
 
 const label63 = "a".repeat(63);
 // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 characters
@@ -78,5 +78,33 @@ describe("rejected hostnames", () => {
 		const result = validateHostname("<script>.acme.com");
 		expect(result.ok).toBe(false);
 		if (!result.ok) expect(result.message).not.toContain("<script>");
+	});
+});
+
+describe("isValidCnameTarget (our configured target, not user input)", () => {
+	it.each([
+		"edge.saas-demo.example",
+		"saas-demo.example", // two labels: a CNAME may point TO an apex
+		"xn--bcher-kva.example", // punycode
+		"a.b.c.d.example",
+		name253,
+	])("accepts %s", (name) => {
+		expect(isValidCnameTarget(name)).toBe(true);
+	});
+
+	it.each([
+		"",
+		"localhost", // one label
+		"Edge.saas-demo.example", // not lowercase (callers normalize first)
+		"edge.saas-demo.example.", // trailing dot (callers normalize first)
+		"edge..saas-demo.example", // empty label
+		"-edge.saas-demo.example",
+		"edge_1.saas-demo.example",
+		"bücher.example", // not punycode
+		"192.0.2.1", // an IP address, not a name
+		"edge.saas-demo.123",
+		name254,
+	])("refuses %j", (name) => {
+		expect(isValidCnameTarget(name)).toBe(false);
 	});
 });
