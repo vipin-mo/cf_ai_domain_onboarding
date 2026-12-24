@@ -68,3 +68,31 @@ export function wasClosedOnPurpose(event: { target?: unknown }): boolean {
 	const target = event.target as { shouldReconnect?: unknown } | null | undefined;
 	return target?.shouldReconnect === false;
 }
+
+// The agent's identity (its name, which is the session id) changed on reconnect: the
+// one reconnect got a new session, so the chat and panel on screen belong to the old
+// one. The page reloads once to show the new session's own state. The time of that
+// reload is kept in sessionStorage (it survives a reload, per tab); another identity
+// change within IDENTITY_RELOAD_WINDOW_MS shows "Connection lost" instead, so a server
+// that keeps changing the identity can't cause a reload loop. If the storage can't be
+// read or written, the page doesn't reload (it can't prove there's no loop).
+export const IDENTITY_RELOAD_KEY = "identity-reload-at";
+export const IDENTITY_RELOAD_WINDOW_MS = 10 * 60_000;
+
+export type IdentityChangeAction = "reload" | "give_up";
+type SmallStorage = { getItem(key: string): string | null; setItem(key: string, value: string): void };
+
+export function onIdentityChange(now: number, storage: SmallStorage | null): IdentityChangeAction {
+	if (!storage) return "give_up";
+	try {
+		const stored = storage.getItem(IDENTITY_RELOAD_KEY);
+		const last = stored === null ? Number.NaN : Number(stored); // no record or garbage: NaN
+		// Recent reload: don't reload again. A time in the future (clock changed) counts as recent.
+		if (Number.isFinite(last) && now - last < IDENTITY_RELOAD_WINDOW_MS) return "give_up";
+		storage.setItem(IDENTITY_RELOAD_KEY, String(now));
+		return "reload";
+	} catch {
+		return "give_up";
+	}
+}
+

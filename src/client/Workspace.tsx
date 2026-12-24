@@ -11,12 +11,21 @@
 //   ({"type":"domains"}), after wire.ts checks it.
 // - Automatic socket retries are off. A close triggers at most one reconnect for the
 //   life of the page (connection.ts); after that the page says to reload.
+// - If that reconnect lands on a different agent (a new session), the page reloads
+//   once, guarded against loops (onIdentityChange in connection.ts).
 import { useAgentChat } from "@cloudflare/ai-chat/react";
 import { useAgent } from "agents/react";
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { MAX_MESSAGE_CHARS } from "../shared";
 import { DomainCard, MessageBlocks, Notice } from "./components";
-import { CONNECTION_LOST, onSocketClose, reconnectBudget, startSession, wasClosedOnPurpose } from "./connection";
+import {
+	CONNECTION_LOST,
+	onIdentityChange,
+	onSocketClose,
+	reconnectBudget,
+	startSession,
+	wasClosedOnPurpose,
+} from "./connection";
 import { blocksFor } from "./view";
 import {
 	parseCheckResult,
@@ -36,6 +45,15 @@ type Connection = { phase: "connecting" | "open" | "reconnecting" } | { phase: "
 type Call = (method: string, args: unknown[]) => Promise<unknown>;
 
 const browserFetch: Parameters<typeof startSession>[0] = (input, init) => fetch(input, init);
+
+// sessionStorage can be missing or throw (e.g. storage blocked); then there's no reload.
+function tabStorage(): Storage | null {
+	try {
+		return window.sessionStorage;
+	} catch {
+		return null;
+	}
+}
 
 export function Workspace() {
 	const [connection, setConnection] = useState<Connection>({ phase: "connecting" });
@@ -82,6 +100,11 @@ export function Workspace() {
 				}
 				agentRef.current?.reconnect();
 			});
+		},
+		// Names aren't logged or shown: they are session ids.
+		onIdentityChange: () => {
+			if (onIdentityChange(Date.now(), tabStorage()) === "reload") window.location.reload();
+			else setConnection({ phase: "lost", message: CONNECTION_LOST });
 		},
 		onMessage: (message: MessageEvent) => {
 			const list = parseDomainsBroadcast(message.data);

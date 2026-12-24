@@ -5,8 +5,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
 	CONNECTION_LOST,
+	IDENTITY_RELOAD_KEY,
+	IDENTITY_RELOAD_WINDOW_MS,
 	SESSION_MESSAGES,
 	SESSION_PATH,
+	onIdentityChange,
 	onSocketClose,
 	reconnectBudget,
 	startSession,
@@ -187,5 +190,45 @@ describe("connection.ts: session first, then at most one reconnect", () => {
 		expect(wasClosedOnPurpose({ target: { shouldReconnect: true } })).toBe(false);
 		expect(wasClosedOnPurpose({ target: null })).toBe(false);
 		expect(wasClosedOnPurpose({})).toBe(false);
+	});
+});
+
+describe("connection.ts: reload once when the agent's identity changes", () => {
+	const MIN = 60_000;
+	// A stand-in for sessionStorage: one per tab, kept across reloads.
+	const tabStorage = (initial: Record<string, string> = {}) => {
+		const map = new Map(Object.entries(initial));
+		return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v), map };
+	};
+
+	it("the first change reloads and records the time; another within 10 minutes gives up", () => {
+		const storage = tabStorage();
+		expect(onIdentityChange(1_000_000, storage)).toBe("reload");
+		expect(storage.map.get(IDENTITY_RELOAD_KEY)).toBe("1000000");
+		// After the reload, the next change 9 minutes later: Connection lost, nothing written.
+		expect(onIdentityChange(1_000_000 + 9 * MIN, storage)).toBe("give_up");
+		expect(storage.map.get(IDENTITY_RELOAD_KEY)).toBe("1000000");
+		// 10 minutes after the reload, a tab left open can recover again.
+		expect(onIdentityChange(1_000_000 + IDENTITY_RELOAD_WINDOW_MS, storage)).toBe("reload");
+	});
+
+	it("no loop: a server that changes the identity on every load gets at most one reload per 10 minutes", () => {
+		const storage = tabStorage();
+		let reloads = 0;
+		for (let t = 0; t < 60 * MIN; t += 5_000) if (onIdentityChange(t, storage) === "reload") reloads++;
+		expect(reloads).toBe(6); // at 0, 10, 20, 30, 40, 50 minutes; 714 other loads gave up
+	});
+
+	it("without working storage it never reloads (it couldn't tell a loop apart)", () => {
+		expect(onIdentityChange(0, null)).toBe("give_up");
+		const throwsOnRead = { getItem: () => { throw new Error("blocked"); }, setItem: () => {} };
+		expect(onIdentityChange(0, throwsOnRead)).toBe("give_up");
+		const throwsOnWrite = { getItem: () => null, setItem: () => { throw new Error("quota"); } };
+		expect(onIdentityChange(0, throwsOnWrite)).toBe("give_up");
+	});
+
+	it("a garbage value counts as no record; a time in the future counts as recent", () => {
+		expect(onIdentityChange(5 * MIN, tabStorage({ [IDENTITY_RELOAD_KEY]: "not a number" }))).toBe("reload");
+		expect(onIdentityChange(5 * MIN, tabStorage({ [IDENTITY_RELOAD_KEY]: String(60 * MIN) }))).toBe("give_up");
 	});
 });
