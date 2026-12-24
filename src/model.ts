@@ -4,13 +4,17 @@
 //   a daily budget policy). Without that variable there is no model (fail closed),
 //   because createAI would otherwise fall back to an auto-created "default" gateway.
 // - Before EVERY model call (each step of a turn), one slot is reserved in the global
-//   daily counter. If none is left (or the counter can't be reached), the call is not
-//   made and the reply is LIMIT_MESSAGE.
-// - A model or gateway error also becomes LIMIT_MESSAGE. That includes the gateway's
-//   daily budget block (a 429 "Spending limit exceeded" with no numeric code) and a
-//   403 when no gateway policy allows the request. The log line keeps the category,
-//   status, any numeric gateway code (older spend-limit rules use 2045) and the
-//   gateway log id, so the cases can be told apart; the error's message text is not logged.
+//   daily counter. If none is left, the call is not made and the reply is LIMIT_MESSAGE.
+//   If the counter can't be reached, the call isn't made either (fail closed) and the
+//   reply is MODEL_ERROR_MESSAGE.
+// - A model or gateway error becomes one of two fixed replies (replyForError):
+//   - a usage limit gets LIMIT_MESSAGE: any 429 (including the gateway's daily budget
+//     block, "Spending limit exceeded", which has no numeric code) or the older
+//     spend-limit code 2045;
+//   - anything else gets MODEL_ERROR_MESSAGE: a 400 (e.g. Workers AI refusing a
+//     request), a 5xx, a 403 when no gateway policy allows the request, the network.
+//   The log line keeps the category, status, any numeric gateway code and the gateway
+//   log id, so the cases can be told apart; the error's message text is not logged.
 import type {
 	LanguageModelV4,
 	LanguageModelV4Middleware,
@@ -19,9 +23,9 @@ import type {
 } from "@ai-sdk/provider";
 import { createAI } from "agents/models/ai-sdk";
 import { wrapLanguageModel } from "ai";
-import { LIMIT_MESSAGE } from "./shared";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "./shared";
 
-export { LIMIT_MESSAGE };
+export { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE };
 
 export type LogEvent = Record<string, string | number | boolean | null>;
 export type Log = (event: LogEvent) => void;
@@ -48,15 +52,16 @@ export function limitedModel(model: LanguageModelV4, deps: LimitDeps): LanguageM
 			const refused = await refusal(deps);
 			if (refused) {
 				deps.log({ event: "model_call_refused", reason: refused });
-				return limitStream();
+				return fixedReplyStream(refused === "daily_cap" ? LIMIT_MESSAGE : MODEL_ERROR_MESSAGE);
 			}
 			let result: LanguageModelV4StreamResult;
 			try {
 				result = await doStream();
 			} catch (error) {
 				if (isAbort(error)) throw error; // the user stopped the reply
-				deps.log({ event: "model_error", during: "start", ...describeModelError(error) });
-				return limitStream();
+				const info = describeModelError(error);
+				deps.log({ event: "model_error", during: "start", ...info });
+				return fixedReplyStream(replyForError(info));
 			}
 			return { ...result, stream: result.stream.pipeThrough(replaceStreamErrors(deps.log)) };
 		},
@@ -79,13 +84,20 @@ async function refusal(deps: LimitDeps): Promise<"daily_cap" | "limiter_error" |
 	}
 }
 
-// What a refused or failed call returns instead: the fixed message, as if the
-// model had written it, so the reply ends normally and no error reaches the user.
-function limitParts(): LanguageModelV4StreamPart[] {
-	const id = "limit-message";
+// Which fixed reply a model error gets (from describeModelError's fields): a usage
+// limit gets LIMIT_MESSAGE, anything else MODEL_ERROR_MESSAGE.
+export function replyForError(info: LogEvent): string {
+	const isLimit = info.status === 429 || info.category === "rate-limit" || info.gatewayCode === 2045;
+	return isLimit ? LIMIT_MESSAGE : MODEL_ERROR_MESSAGE;
+}
+
+// What a refused or failed call returns instead: a fixed message, as if the model had
+// written it, so the reply ends normally and no error reaches the user.
+function fixedReplyParts(text: string): LanguageModelV4StreamPart[] {
+	const id = "fixed-reply";
 	return [
 		{ type: "text-start", id },
-		{ type: "text-delta", id, delta: LIMIT_MESSAGE },
+		{ type: "text-delta", id, delta: text },
 		{ type: "text-end", id },
 		{
 			type: "finish",
@@ -98,19 +110,19 @@ function limitParts(): LanguageModelV4StreamPart[] {
 	];
 }
 
-function limitStream(): LanguageModelV4StreamResult {
+function fixedReplyStream(text: string): LanguageModelV4StreamResult {
 	return {
 		stream: new ReadableStream<LanguageModelV4StreamPart>({
 			start(controller) {
 				controller.enqueue({ type: "stream-start", warnings: [] });
-				for (const part of limitParts()) controller.enqueue(part);
+				for (const part of fixedReplyParts(text)) controller.enqueue(part);
 				controller.close();
 			},
 		}),
 	};
 }
 
-// An error in the middle of a stream also ends the reply with the fixed message.
+// An error in the middle of a stream also ends the reply with a fixed message.
 function replaceStreamErrors(log: Log): TransformStream<LanguageModelV4StreamPart, LanguageModelV4StreamPart> {
 	return new TransformStream({
 		transform(part, controller) {
@@ -118,8 +130,9 @@ function replaceStreamErrors(log: Log): TransformStream<LanguageModelV4StreamPar
 				controller.enqueue(part);
 				return;
 			}
-			log({ event: "model_error", during: "stream", ...describeModelError(part.error) });
-			for (const limitPart of limitParts()) controller.enqueue(limitPart);
+			const info = describeModelError(part.error);
+			log({ event: "model_error", during: "stream", ...info });
+			for (const fixed of fixedReplyParts(replyForError(info))) controller.enqueue(fixed);
 			controller.terminate();
 		},
 	});

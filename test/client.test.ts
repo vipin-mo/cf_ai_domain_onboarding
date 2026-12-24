@@ -21,7 +21,7 @@ import {
 	parseRecords,
 	parseStatusResult,
 } from "../src/client/wire";
-import { LIMIT_MESSAGE } from "../src/shared";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../src/shared";
 
 const HOST = "shop.example.com";
 const RECORDS = [
@@ -130,6 +130,7 @@ describe("view.ts: what a chat message shows", () => {
 			{ kind: "text", text: "Let me" },
 			{ kind: "limit" },
 		]);
+		expect(blocksFor(assistant({ type: "text", text: MODEL_ERROR_MESSAGE }))).toEqual([{ kind: "model_error" }]);
 		// Only from the assistant: a user pasting the same sentence just sees their text.
 		expect(blocksFor({ role: "user", parts: [{ type: "text", text: LIMIT_MESSAGE }] })).toEqual([{ kind: "text", text: LIMIT_MESSAGE }]);
 	});

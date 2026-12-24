@@ -12,7 +12,7 @@
 // - A tool that hasn't finished shows a fixed "working" line; a failed one shows a
 //   fixed line (its error text isn't shown).
 // - Other parts (reasoning, step markers, files, sources) are skipped.
-import { LIMIT_MESSAGE } from "../shared";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../shared";
 import {
 	parseCheckResult,
 	parsePlanResult,
@@ -24,7 +24,8 @@ import {
 
 export type Block =
 	| { kind: "text"; text: string }
-	| { kind: "limit" } // the daily-limit / model-error reply
+	| { kind: "limit" } // the usage-limit reply
+	| { kind: "model_error" } // the reply for any other model error
 	| { kind: "records"; hostname: string; status: DomainStatus; created: boolean; records: DnsRecord[] }
 	| ({ kind: "check"; hostname: string; status: DomainStatus } & CheckSummary)
 	| { kind: "status"; hostname: string; status: DomainStatus; lastCheck: (CheckSummary & { at: number }) | null }
@@ -66,8 +67,10 @@ function blockFor(part: Part, fromAssistant: boolean): Block | null {
 	if (type === "text") {
 		const text = typeof part.text === "string" ? part.text : "";
 		if (text.trim() === "") return null;
-		// The limit reply arrives as ordinary assistant text, in its own text part.
-		return fromAssistant && text.trim() === LIMIT_MESSAGE ? { kind: "limit" } : { kind: "text", text };
+		// The two fixed replies arrive as ordinary assistant text, each in its own text part.
+		if (fromAssistant && text.trim() === LIMIT_MESSAGE) return { kind: "limit" };
+		if (fromAssistant && text.trim() === MODEL_ERROR_MESSAGE) return { kind: "model_error" };
+		return { kind: "text", text };
 	}
 	if (type === "dynamic-tool") return { kind: "unknown_tool" };
 	if (typeof type !== "string" || !type.startsWith("tool-")) return null;

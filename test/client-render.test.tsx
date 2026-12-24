@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest";
 import { DomainCard, MessageBlocks } from "../src/client/components";
 import { blocksFor } from "../src/client/view";
 import type { DomainView } from "../src/client/wire";
-import { LIMIT_MESSAGE } from "../src/shared";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../src/shared";
 
 const ATTACK = `<img src=x onerror="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">x</a>`;
 
@@ -48,6 +48,11 @@ describe("rendered HTML", () => {
 	it("the limit reply renders as an alert with the fixed text", () => {
 		const html = render([{ type: "text", text: LIMIT_MESSAGE }]);
 		expect(html).toBe(`<p class="notice notice-warning" role="alert">${LIMIT_MESSAGE}</p>`);
+	});
+
+	it("the error reply renders as an alert with its own fixed text", () => {
+		const html = render([{ type: "text", text: MODEL_ERROR_MESSAGE }]);
+		expect(html).toBe(`<p class="notice notice-error" role="alert">${MODEL_ERROR_MESSAGE.replace("couldn't", "couldn&#x27;t")}</p>`);
 	});
 
 	it("an unknown tool renders the fixed note and nothing from the call", () => {

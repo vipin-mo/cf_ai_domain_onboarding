@@ -2,7 +2,7 @@
 // Every value is rendered as a React text child or attribute, which React escapes.
 // Nothing here uses raw HTML (a test scans src/client for the ways to inject it).
 import { useState, type ReactNode } from "react";
-import { LIMIT_MESSAGE } from "../shared";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../shared";
 import {
 	CHECK_OUTCOME_LABELS,
 	NOTES,
@@ -28,6 +28,8 @@ function BlockView({ block }: { block: Block }) {
 			return <p className="text">{block.text}</p>;
 		case "limit":
 			return <Notice tone="warning">{LIMIT_MESSAGE}</Notice>;
+		case "model_error":
+			return <Notice tone="error">{MODEL_ERROR_MESSAGE}</Notice>;
 		case "records":
 			return <RecordsCard hostname={block.hostname} status={block.status} records={block.records} />;
 		case "check":

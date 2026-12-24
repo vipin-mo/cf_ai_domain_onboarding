@@ -3,7 +3,7 @@
 // Each chat turn goes through these checks, in order, before any model call:
 //   1. the newest user message is at most MAX_MESSAGE_CHARS long   (else TOO_LONG_MESSAGE)
 //   2. the per-session rate limit allows another turn               (else LIMIT_MESSAGE)
-//   3. the model can be built (AI_GATEWAY_ID is set)                (else LIMIT_MESSAGE)
+//   3. the model can be built (AI_GATEWAY_ID is set)                (else MODEL_ERROR_MESSAGE)
 // Then every model call (each step of the turn) reserves a slot in the global daily
 // counter first (see limitedModel in model.ts). Which tools each step may call, and the
 // rule that a turn always ends with text, are in turn.ts.
@@ -36,7 +36,7 @@ import {
 import type { DnsOptions } from "./dns";
 import { DomainStore, type CheckOutcome, type DomainRecord, type DomainStatus } from "./domains";
 import { validateHostname } from "./hostname";
-import { LIMIT_MESSAGE, createGatewayModel, limitedModel, logEvent } from "./model";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE, createGatewayModel, limitedModel, logEvent } from "./model";
 import { RecheckStore, type Recheck } from "./rechecks";
 import {
 	checkRecords,
@@ -131,7 +131,7 @@ export class DomainAgent extends AIChatAgent<Env> {
 			model = agentDeps.createModel(this.env);
 		} catch {
 			logEvent({ event: "chat_turn_refused", reason: "model_not_configured" });
-			return textReply(LIMIT_MESSAGE);
+			return textReply(MODEL_ERROR_MESSAGE);
 		}
 
 		const tools = createTools(this.toolDeps());

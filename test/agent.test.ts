@@ -20,7 +20,7 @@ import {
 } from "../src/agent";
 import { NO_ANSWER_MESSAGE, activeToolsFor } from "../src/turn";
 import { generateVerificationToken } from "../src/dns";
-import { LIMIT_MESSAGE } from "../src/model";
+import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../src/model";
 import { AGENT_PATH } from "../src/server";
 import { createSession } from "../src/session";
 import { createTools } from "../src/tools";
@@ -404,12 +404,12 @@ describe("cost controls in a chat turn", () => {
 		expect(answers[10]).toBe(false);
 	});
 
-	it("no model configured (e.g. AI_GATEWAY_ID missing): the limit message, no call", async () => {
+	it("no model configured (e.g. AI_GATEWAY_ID missing): the error reply, no call", async () => {
 		agentDeps.createModel = () => {
 			throw new Error("AI_GATEWAY_ID is not set");
 		};
 		const chat = await openChat();
-		expect((await chat.say("hi")).replyText).toBe(LIMIT_MESSAGE);
+		expect((await chat.say("hi")).replyText).toBe(MODEL_ERROR_MESSAGE);
 	});
 
 	it("the default model reserves a slot in the global counter (real wiring, mocked binding)", async () => {
@@ -795,12 +795,12 @@ describe("what the page shows for real replies", () => {
 		expect(JSON.stringify(blocks)).not.toMatch(/set_status|validated/);
 	});
 
-	it("a model error part way through: the cut-off text, then the limit notice as its own block", async () => {
+	it("a model error part way through: the cut-off text, then the error notice as its own block", async () => {
 		const model = scriptedModel(failingTurn(new Error("boom")));
 		agentDeps.createModel = () => model;
 		const chat = await openChat();
 		const { reply } = await chat.say("hi");
-		expect(blocksFor(reply)).toEqual([{ kind: "text", text: "Let me" }, { kind: "limit" }]);
+		expect(blocksFor(reply)).toEqual([{ kind: "text", text: "Let me" }, { kind: "model_error" }]);
 	});
 
 	it("the daily cap: the limit notice and nothing else", async () => {

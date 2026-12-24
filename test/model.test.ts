@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
 	LIMIT_MESSAGE,
+	MODEL_ERROR_MESSAGE,
+	replyForError,
 	createGatewayModel,
 	describeModelError,
 	gatewayErrorCode,
@@ -65,7 +67,7 @@ describe("the daily cap is checked before every model call", () => {
 		expect(logs).toEqual([{ event: "model_call_refused", reason: "daily_cap" }]);
 	});
 
-	it("the counter can't be reached: the call is refused too (fail closed)", async () => {
+	it("the counter can't be reached: the call is refused too (fail closed), with the error reply", async () => {
 		const model = scriptedModel(textTurn("should not appear"));
 		const { wrapped, logs } = setup(
 			model,
@@ -73,7 +75,7 @@ describe("the daily cap is checked before every model call", () => {
 				throw new Error("Durable Object unavailable");
 			}),
 		);
-		expect(await run(wrapped)).toBe(LIMIT_MESSAGE);
+		expect(await run(wrapped)).toBe(MODEL_ERROR_MESSAGE);
 		expect(model.doStreamCalls).toHaveLength(0);
 		expect(logs).toEqual([{ event: "model_call_refused", reason: "limiter_error" }]);
 	});
@@ -103,7 +105,7 @@ describe("the daily cap is checked before every model call", () => {
 	});
 });
 
-describe("model and gateway errors become LIMIT_MESSAGE", () => {
+describe("model and gateway errors: LIMIT_MESSAGE for usage limits, MODEL_ERROR_MESSAGE for the rest", () => {
 	it("a gateway 429 (code 2045): one call, LIMIT_MESSAGE, and the code and log id are logged", async () => {
 		vi.mocked(env.AI.run).mockResolvedValue(gateway429Response() as never);
 		const { wrapped, logs } = setup(createGatewayModel(env));
@@ -130,27 +132,62 @@ describe("model and gateway errors become LIMIT_MESSAGE", () => {
 		expect(logs[0]).toMatchObject({ event: "model_error", gatewayCode: 2045 });
 	});
 
-	it("any other model error (here a 500) also gives LIMIT_MESSAGE", async () => {
+	it("a 500 gives MODEL_ERROR_MESSAGE, not the limit message", async () => {
 		vi.mocked(env.AI.run).mockResolvedValue(new Response("oops", { status: 500 }) as never);
 		const { wrapped, logs } = setup(createGatewayModel(env));
-		expect(await run(wrapped)).toBe(LIMIT_MESSAGE);
+		expect(await run(wrapped)).toBe(MODEL_ERROR_MESSAGE);
 		expect(logs[0]).toMatchObject({ event: "model_error", category: "provider-error", status: 500, gatewayCode: null });
 		expect(env.AI.run).toHaveBeenCalledTimes(1); // createAI doesn't retry on its own either
 	});
 
 	// The bodies AI Gateway's docs give for a Policies budget block (429, no numeric code)
 	// and for a request no policy allows (403). Both are logged by status, without a code.
+	// Only the budget block is a usage limit.
 	it.each([
-		[429, "rate-limit", { success: false, error: { message: "Spending limit exceeded", bucket: "b1", spent: 1000.42, limit: 1000 } }],
-		[403, "auth", { success: false, error: { message: "Access denied by policy" } }],
-	])("a gateway policy refusal (%i) also gives LIMIT_MESSAGE", async (status, category, body) => {
+		[429, "rate-limit", { success: false, error: { message: "Spending limit exceeded", bucket: "b1", spent: 1000.42, limit: 1000 } }, LIMIT_MESSAGE],
+		[403, "auth", { success: false, error: { message: "Access denied by policy" } }, MODEL_ERROR_MESSAGE],
+	])("a gateway policy refusal (%i): its fixed reply", async (status, category, body, reply) => {
 		vi.mocked(env.AI.run).mockResolvedValue(
 			new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }) as never,
 		);
 		const { wrapped, logs } = setup(createGatewayModel(env));
-		expect(await run(wrapped)).toBe(LIMIT_MESSAGE);
+		expect(await run(wrapped)).toBe(reply);
 		expect(env.AI.run).toHaveBeenCalledTimes(1);
 		expect(logs).toEqual([{ event: "model_error", during: "start", category, status, gatewayCode: null, logId: null }]);
+	});
+
+	// Found in Chrome: Workers AI refused a history with several tool calls in one message.
+	it("a 400 from Workers AI (code 8007) gives MODEL_ERROR_MESSAGE; status, code and log id are logged", async () => {
+		const body = { success: false, errors: [{ message: "AiError: This model only supports single tool-calls at once!", code: 8007 }] };
+		vi.mocked(env.AI.run).mockResolvedValue(
+			new Response(JSON.stringify(body), {
+				status: 400,
+				headers: { "content-type": "application/json", "cf-aig-log-id": "01FAKE-GATEWAY-LOG-ID" },
+			}) as never,
+		);
+		const { wrapped, logs } = setup(createGatewayModel(env));
+		expect(await run(wrapped)).toBe(MODEL_ERROR_MESSAGE);
+		expect(env.AI.run).toHaveBeenCalledTimes(1);
+		expect(logs).toEqual([
+			{ event: "model_error", during: "start", category: expect.any(String), status: 400, gatewayCode: 8007, logId: "01FAKE-GATEWAY-LOG-ID" },
+		]);
+		expect(JSON.stringify(logs)).not.toContain("single tool-calls");
+	});
+
+	it("replyForError: which errors count as a usage limit", () => {
+		const e = (status: number | null, category = "unknown", gatewayCode: number | null = null) => ({ status, category, gatewayCode });
+		expect(replyForError(e(429))).toBe(LIMIT_MESSAGE);
+		expect(replyForError(e(null, "rate-limit"))).toBe(LIMIT_MESSAGE);
+		expect(replyForError(e(null, "unknown", 2045))).toBe(LIMIT_MESSAGE); // older spend-limit code
+		for (const other of [e(400), e(403, "auth"), e(500, "provider-error"), e(503), e(null), e(400, "unknown", 8007)]) {
+			expect(replyForError(other), JSON.stringify(other)).toBe(MODEL_ERROR_MESSAGE);
+		}
+	});
+
+	it("a non-limit error part in the middle of the stream ends the reply with MODEL_ERROR_MESSAGE", async () => {
+		const model = scriptedModel(failingTurn(new Error("boom")));
+		const { wrapped } = setup(model);
+		expect(await run(wrapped)).toBe(`Let me${MODEL_ERROR_MESSAGE}`);
 	});
 
 	it("an error part in the middle of the stream ends the reply with LIMIT_MESSAGE", async () => {
