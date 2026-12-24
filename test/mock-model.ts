@@ -29,6 +29,15 @@ export function toolTurn(toolName: string, input: unknown, toolCallId = `call-${
 	]);
 }
 
+// One step with several tool calls (some models do this; Workers AI then refuses the
+// history unless each call gets its own assistant message).
+export function toolsTurn(...calls: { toolName: string; input: unknown; id: string }[]): LanguageModelV4StreamResult {
+	return streamOf([
+		...calls.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: c.toolName, input: JSON.stringify(c.input) })),
+		{ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage: USAGE },
+	]);
+}
+
 // A turn whose stream fails part way (after some text).
 export function failingTurn(error: unknown): LanguageModelV4StreamResult {
 	return streamOf([

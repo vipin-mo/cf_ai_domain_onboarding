@@ -140,7 +140,13 @@ export class DomainAgent extends AIChatAgent<Env> {
 			}),
 			// Built before every model call, not once per turn: check_dns can change a
 			// domain's status in the middle of a turn, and the next call must see the new one.
-			prepareStep: () => ({ instructions: systemPrompt(this.domains.list()) }),
+			// The messages so far are split to one tool call per assistant message: Workers AI
+			// refuses a message with several (a step with two calls would otherwise break the
+			// next step of the same turn).
+			prepareStep: ({ messages }) => ({
+				instructions: systemPrompt(this.domains.list()),
+				messages: oneToolCallPerMessage(messages),
+			}),
 			messages: await modelContext(this.messages, tools),
 			tools,
 			stopWhen: isStepCount(MAX_STEPS),
@@ -352,19 +358,56 @@ export async function modelContext(messages: UIMessage[], tools: ToolSet): Promi
 			const text = textOf(message).slice(0, MAX_MESSAGE_CHARS);
 			if (text) cleaned.push({ id: message.id, role: "user", parts: [{ type: "text", text }] });
 		} else if (message.role === "assistant") {
-			const parts = message.parts.filter((part) => isTextUIPart(part) || isToolUIPart(part));
-			if (parts.length > 0) cleaned.push({ id: message.id, role: "assistant", parts });
+			// step-start parts are kept: convertToModelMessages starts a new assistant message
+			// at each one. Without them, all of a turn's tool calls merge into one message.
+			const parts = message.parts.filter(
+				(part) => isTextUIPart(part) || isToolUIPart(part) || part.type === "step-start",
+			);
+			if (parts.some((part) => part.type !== "step-start")) cleaned.push({ id: message.id, role: "assistant", parts });
 		}
 		// system messages from the history are dropped: the only system prompt is ours
 	}
 
 	const modelMessages = await convertToModelMessages(cleaned, { tools, ignoreIncompleteToolCalls: true });
-	return pruneMessages({
+	const pruned = pruneMessages({
 		messages: modelMessages,
 		reasoning: "all",
 		toolCalls: "before-last-2-messages", // older tool calls and results are dropped
 		emptyMessages: "remove",
 	});
+	// Split after pruning, so two calls made in the same (last) step are both kept.
+	return oneToolCallPerMessage(pruned);
+}
+
+// Workers AI accepts at most one tool call per assistant message ("This model only
+// supports single tool-calls at once!", a 400). An assistant message with several calls
+// becomes one assistant message per call, each followed by a tool message with that
+// call's result. Text and other parts stay with the first call. Nothing is dropped
+// except results that match no call in the message (they can't be sent anyway).
+export function oneToolCallPerMessage(messages: ModelMessage[]): ModelMessage[] {
+	const out: ModelMessage[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		if (message.role !== "assistant" || typeof message.content === "string") {
+			out.push(message);
+			continue;
+		}
+		const calls = message.content.filter((part) => part.type === "tool-call");
+		if (calls.length <= 1) {
+			out.push(message);
+			continue;
+		}
+		const next = messages[i + 1];
+		const results = next?.role === "tool" ? next.content : [];
+		if (next?.role === "tool") i++; // its results are placed below
+		const others = message.content.filter((part) => part.type !== "tool-call");
+		calls.forEach((call, index) => {
+			out.push({ ...message, content: index === 0 ? [...others, call] : [call] });
+			const own = results.filter((part) => part.type === "tool-result" && part.toolCallId === call.toolCallId);
+			if (own.length > 0) out.push({ role: "tool", content: own });
+		});
+	}
+	return out;
 }
 
 // The domain list comes from the store, so it is the truth even if the chat says otherwise.

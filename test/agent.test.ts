@@ -15,6 +15,7 @@ import {
 	TOO_LONG_MESSAGE,
 	agentDeps,
 	modelContext,
+	oneToolCallPerMessage,
 } from "../src/agent";
 import { generateVerificationToken } from "../src/dns";
 import { LIMIT_MESSAGE } from "../src/model";
@@ -23,7 +24,7 @@ import { createSession } from "../src/session";
 import { createTools } from "../src/tools";
 import { fakeDns, type World } from "./fake-dns";
 import { blocksFor } from "../src/client/view";
-import { failingTurn, promptText, scriptedModel, textTurn, toolTurn } from "./mock-model";
+import { failingTurn, promptText, scriptedModel, textTurn, toolTurn, toolsTurn } from "./mock-model";
 
 const ORIGIN = "http://localhost:5173";
 const HOST = "shop.acme.com";
@@ -503,6 +504,159 @@ describe("modelContext: what the model sees of the conversation", () => {
 		);
 		expect(JSON.stringify(context)).toContain("recordsShownToUserInCard");
 		expect(JSON.stringify(context)).not.toContain(token);
+	});
+});
+
+// Workers AI refuses an assistant message with more than one tool call (a 400, "This
+// model only supports single tool-calls at once!", internal code 8007). Found in Chrome:
+// a 4-step turn was sent back on the next turn as one message with 4 calls.
+describe("one tool call per assistant message", () => {
+	const tools = createTools({ store: {} as never, cnameTarget: "edge.saas-demo.example", log: () => undefined });
+	type Msg = { role: string; content: unknown };
+	const callIds = (m: Msg) =>
+		Array.isArray(m.content) ? m.content.filter((p) => p.type === "tool-call").map((p) => p.toolCallId as string) : [];
+	const resultIds = (m: Msg) =>
+		Array.isArray(m.content) ? m.content.filter((p) => p.type === "tool-result").map((p) => p.toolCallId as string) : [];
+	// Every assistant message has at most one call, and each tool message answers exactly
+	// the call in the assistant message just before it.
+	function expectOneCallPerMessage(messages: readonly Msg[]) {
+		messages.forEach((m, i) => {
+			if (m.role === "assistant") expect(callIds(m).length, `message ${i}`).toBeLessThanOrEqual(1);
+			if (m.role === "tool") expect(resultIds(m), `message ${i}`).toEqual(callIds(messages[i - 1]!));
+		});
+	}
+	const step = (toolName: string, toolCallId: string, text?: string) => [
+		{ type: "step-start" as const },
+		...(text ? [{ type: "text" as const, text }] : []),
+		{
+			type: `tool-${toolName}` as "tool-get_status",
+			toolCallId,
+			state: "output-available" as const,
+			input: { hostname: HOST },
+			output: { ok: false, error: "not_planned", message: "That hostname hasn't been planned yet." },
+		},
+	];
+
+	it("a stored 4-step turn (one call per step) is sent back as one call per assistant message", async () => {
+		const history = [
+			userMessage("Please connect shop.example.com", "u1"),
+			{
+				id: "a1",
+				role: "assistant",
+				parts: [
+					...step("plan_records", "c1", "Step 1."),
+					...step("check_dns", "c2", "Step 2."),
+					...step("get_status", "c3", "Step 3."),
+					...step("check_dns", "c4", "Step 4."),
+				],
+			},
+			userMessage("ok, what now?", "u2"),
+		] as UIMessage[];
+		const context = await modelContext(history, tools);
+		expectOneCallPerMessage(context);
+		// Each step stays its own message, text in its place. Older steps' calls are pruned
+		// (before-last-2-messages); the last step's call stays.
+		const textOf = (m: Msg) => (Array.isArray(m.content) ? m.content.filter((p) => p.type === "text").map((p) => p.text).join("+") : m.content);
+		expect(context.map((m) => [m.role, textOf(m), [...callIds(m), ...resultIds(m)].join(",")].join("|"))).toEqual([
+			"user|Please connect shop.example.com|",
+			"assistant|Step 1.|",
+			"assistant|Step 2.|",
+			"assistant|Step 3.|",
+			"assistant|Step 4.|c4",
+			"tool||c4",
+			"user|ok, what now?|",
+		]);
+	});
+
+	it("a stored step with two tool calls is split by modelContext itself", async () => {
+		const [start, first] = step("plan_records", "c1");
+		const [, second] = step("plan_records", "c2");
+		const context = await modelContext(
+			[
+				userMessage("connect shop.example.com and www.example.com", "u1"),
+				{ id: "a1", role: "assistant", parts: [start!, first!, { ...second!, input: { hostname: "www.example.com" } }] },
+				userMessage("what now?", "u2"),
+			] as UIMessage[],
+			tools,
+		);
+		expectOneCallPerMessage(context);
+		expect(context.flatMap(callIds)).toEqual(["c1", "c2"]);
+	});
+
+	it("the real agent: a stored turn that ended after 4 tool steps (no text) doesn't break the next turn", async () => {
+		// Exactly the Chrome case: plan_records, check_dns, get_status, check_dns, and no text.
+		const model = scriptedModel(textTurn("Create the records in the card, then ask me to check."));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		await chat.inAgent((agent) =>
+			agent.persistMessages([
+				userMessage("Please connect shop.example.com", "u1"),
+				{
+					id: "a1",
+					role: "assistant",
+					parts: [...step("plan_records", "c1"), ...step("check_dns", "c2"), ...step("get_status", "c3"), ...step("check_dns", "c4")],
+				},
+			] as UIMessage[]),
+		);
+		await chat.say("what now?");
+		const prompt = model.doStreamCalls[0]!.prompt as Msg[];
+		expect(prompt.flatMap(callIds)).toEqual(["c4"]); // the last step's call is still there
+		expectOneCallPerMessage(prompt);
+	});
+
+	it("one step with two tool calls: both run, and later steps and turns get them split", async () => {
+		const model = scriptedModel(
+			toolsTurn(
+				{ toolName: "plan_records", input: { hostname: HOST }, id: "c1" },
+				{ toolName: "plan_records", input: { hostname: "www.acme.com" }, id: "c2" },
+			),
+			textTurn("Planned both."),
+			textTurn("Create the records in the cards."),
+		);
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("connect shop.acme.com and www.acme.com");
+		// Both calls ran in one step: the stored reply has two tool parts after one step-start.
+		expect(reply.parts.map((p) => p.type)).toEqual(["step-start", "tool-plan_records", "tool-plan_records", "step-start", "text"]);
+		expect(await chat.inAgent((a) => a.domains.list().map((d) => d.hostname))).toEqual([HOST, "www.acme.com"]);
+
+		const sameTurnNextStep = model.doStreamCalls[1]!.prompt as Msg[];
+		expectOneCallPerMessage(sameTurnNextStep);
+		expect(sameTurnNextStep.flatMap(callIds)).toEqual(["c1", "c2"]);
+
+		await chat.say("what now?");
+		expectOneCallPerMessage(model.doStreamCalls[2]!.prompt as Msg[]);
+	});
+
+	it("oneToolCallPerMessage: splits calls and their results; leaves everything else as it is", () => {
+		const call = (id: string) => ({ type: "tool-call" as const, toolCallId: id, toolName: "get_status", input: {} });
+		const result = (id: string) => ({
+			type: "tool-result" as const,
+			toolCallId: id,
+			toolName: "get_status",
+			output: { type: "json" as const, value: id },
+		});
+		const user = { role: "user" as const, content: "hi" };
+		const single = { role: "assistant" as const, content: [{ type: "text" as const, text: "one" }, call("x")] };
+		expect(
+			oneToolCallPerMessage([
+				user,
+				{ role: "assistant", content: [{ type: "text", text: "Let me look." }, call("a"), call("b")] },
+				{ role: "tool", content: [result("b"), result("a")] }, // results in any order
+				single,
+				{ role: "tool", content: [result("x")] },
+				{ role: "assistant", content: "plain text" },
+			]),
+		).toEqual([
+			user,
+			{ role: "assistant", content: [{ type: "text", text: "Let me look." }, call("a")] },
+			{ role: "tool", content: [result("a")] },
+			{ role: "assistant", content: [call("b")] },
+			{ role: "tool", content: [result("b")] },
+			single,
+			{ role: "tool", content: [result("x")] },
+			{ role: "assistant", content: "plain text" },
+		]);
 	});
 });
 
