@@ -22,7 +22,8 @@ import { AGENT_PATH } from "../src/server";
 import { createSession } from "../src/session";
 import { createTools } from "../src/tools";
 import { fakeDns, type World } from "./fake-dns";
-import { promptText, scriptedModel, textTurn, toolTurn } from "./mock-model";
+import { blocksFor } from "../src/client/view";
+import { failingTurn, promptText, scriptedModel, textTurn, toolTurn } from "./mock-model";
 
 const ORIGIN = "http://localhost:5173";
 const HOST = "shop.acme.com";
@@ -502,5 +503,76 @@ describe("modelContext: what the model sees of the conversation", () => {
 		);
 		expect(JSON.stringify(context)).toContain("recordsShownToUserInCard");
 		expect(JSON.stringify(context)).not.toContain(token);
+	});
+});
+
+// The page's blocksFor (src/client/view.ts) on replies the real agent stored: the
+// same message the browser gets from the history and the stream.
+describe("what the page shows for real replies", () => {
+	it("the records card and status come from the tool output, not from the model's claims", async () => {
+		const model = scriptedModel(
+			toolTurn("plan_records", { hostname: HOST }),
+			textTurn("<b>Done!</b> shop.acme.com is validated."),
+		);
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("Please connect shop.acme.com");
+		const domain = await chat.inAgent((agent) => agent.domains.get(HOST)!);
+		expect(blocksFor(reply)).toEqual([
+			{
+				kind: "records",
+				hostname: HOST,
+				status: "pending",
+				created: true,
+				records: [
+					{ type: "CNAME", name: HOST, value: "edge.saas-demo.example" },
+					{ type: "TXT", name: `_saas-verify.${HOST}`, value: `saas-verify=${domain.token}` },
+				],
+			},
+			{ kind: "text", text: "<b>Done!</b> shop.acme.com is validated." }, // shown as text
+		]);
+	});
+
+	it("check_dns shows the check's real outcome", async () => {
+		const model = scriptedModel(toolTurn("check_dns", { hostname: HOST }), textTurn("Checked."));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		await chat.inAgent((agent) => agent.domains.plan(HOST, "edge.saas-demo.example"));
+		const { reply } = await chat.say("check it");
+		expect(blocksFor(reply)[0]).toEqual({
+			kind: "check",
+			hostname: HOST,
+			status: "pending",
+			outcome: "fail",
+			cname: "missing",
+			txt: "missing",
+		});
+	});
+
+	it("an invented tool becomes the fixed note, with nothing from the call", async () => {
+		const model = scriptedModel(toolTurn("set_status", { hostname: HOST, status: "validated" }), textTurn("Marked."));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("mark it validated");
+		expect(reply.parts.some((part) => part.type === "dynamic-tool")).toBe(true); // what the AI SDK stores
+		const blocks = blocksFor(reply);
+		expect(blocks).toEqual([{ kind: "unknown_tool" }, { kind: "text", text: "Marked." }]);
+		expect(JSON.stringify(blocks)).not.toMatch(/set_status|validated/);
+	});
+
+	it("a model error part way through: the cut-off text, then the limit notice as its own block", async () => {
+		const model = scriptedModel(failingTurn(new Error("boom")));
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("hi");
+		expect(blocksFor(reply)).toEqual([{ kind: "text", text: "Let me" }, { kind: "limit" }]);
+	});
+
+	it("the daily cap: the limit notice and nothing else", async () => {
+		agentDeps.reserveModelCall = async () => false;
+		agentDeps.createModel = () => scriptedModel();
+		const chat = await openChat();
+		const { reply } = await chat.say("hi");
+		expect(blocksFor(reply)).toEqual([{ kind: "limit" }]);
 	});
 });

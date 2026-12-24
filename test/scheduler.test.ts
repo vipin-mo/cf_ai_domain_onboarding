@@ -18,6 +18,13 @@ import {
 import { MAX_DOMAINS } from "../src/domains";
 import { AGENT_PATH } from "../src/server";
 import { createSession } from "../src/session";
+import {
+	parseCheckResult,
+	parseDomainList,
+	parseDomainsBroadcast,
+	parsePlanResult,
+	parseRemoveResult,
+} from "../src/client/wire";
 import { fakeDns, type World } from "./fake-dns";
 
 const MIN = 60_000;
@@ -427,5 +434,90 @@ describe("callables over the readonly WebSocket", () => {
 		await tab.rpc("listDomains"); // a round trip, so the state message was handled first
 		expect(await tab.run((a) => a.state ?? null)).toBeNull();
 		expect(await tab.run((a) => a.domains.get(HOST)!.status)).toBe("pending");
+	});
+});
+
+// The page's parsers (src/client/wire.ts) on what the agent really sends. toEqual
+// means the parser keeps every field: if the server's shapes change, these fail.
+describe("what the Domains panel reads", () => {
+	async function connect() {
+		const { setCookie } = await createSession(env.SESSION_SECRET);
+		const response = await exports.default.fetch(
+			new Request(`https://example.com${AGENT_PATH}`, {
+				headers: { upgrade: "websocket", origin: "http://localhost:5173", cookie: setCookie.split(";")[0]! },
+			}),
+		);
+		const ws = response.webSocket!;
+		ws.accept();
+		const raw: string[] = [];
+		ws.addEventListener("message", (event) => {
+			raw.push(String(event.data));
+		});
+		const rpc = async (method: string, ...args: unknown[]) => {
+			const id = crypto.randomUUID();
+			ws.send(JSON.stringify({ type: "rpc", id, method, args }));
+			let result: unknown;
+			await vi.waitFor(
+				() => {
+					const reply = raw.map((r) => JSON.parse(r)).find((f) => f.type === "rpc" && f.id === id && f.done !== false);
+					if (!reply?.success) throw new Error("no reply");
+					result = reply.result;
+				},
+				{ timeout: 3_000, interval: 10 },
+			);
+			return result;
+		};
+		// The newest domains broadcast, read the way the page reads it.
+		const lastBroadcast = () => raw.map(parseDomainsBroadcast).filter((list) => list !== null).at(-1) ?? null;
+		return { rpc, lastBroadcast };
+	}
+
+	it("Add: the plan result and the broadcast parse to exactly what the agent sent", async () => {
+		const tab = await connect();
+		const added = await tab.rpc("addDomain", HOST);
+		expect(parsePlanResult(added)).toEqual(added);
+		const listed = await tab.rpc("listDomains");
+		expect(parseDomainList(listed)).toEqual(listed);
+		expect(tab.lastBroadcast()).toEqual(listed);
+		expect(tab.lastBroadcast()).toEqual([expect.objectContaining({ hostname: HOST, status: "pending" })]);
+	});
+
+	it("Add with a bad hostname: a failure with the agent's fixed message", async () => {
+		const tab = await connect();
+		const refused = parsePlanResult(await tab.rpc("addDomain", "<b>not a host</b>"));
+		expect(refused).toMatchObject({ ok: false, error: "invalid_hostname" });
+		expect(refused!.ok === false && refused!.message).not.toContain("<b>");
+	});
+
+	it("Check now: the result parses, and the broadcast carries the new status", async () => {
+		const tab = await connect();
+		const plan = parsePlanResult(await tab.rpc("addDomain", HOST));
+		if (!plan?.ok) throw new Error("plan failed");
+		const first = await tab.rpc("checkNow", HOST);
+		expect(parseCheckResult(first)).toEqual(first);
+		expect(tab.lastBroadcast()![0]).toMatchObject({ status: "pending", lastCheck: { outcome: "fail" } });
+
+		createRecords(plan.records);
+		expect(parseCheckResult(await tab.rpc("checkNow", HOST))).toMatchObject({ ok: true, status: "validated" });
+		expect(tab.lastBroadcast()![0]).toMatchObject({ status: "validated", lastCheck: { outcome: "pass" }, autoRecheck: null });
+	});
+
+	it(`Check now past ${MANUAL_CHECKS_PER_MINUTE} a minute: the page gets the rate-limit message`, async () => {
+		const tab = await connect();
+		await tab.rpc("addDomain", HOST);
+		for (let i = 0; i < MANUAL_CHECKS_PER_MINUTE; i++) await tab.rpc("checkNow", HOST);
+		expect(parseCheckResult(await tab.rpc("checkNow", HOST))).toEqual({
+			ok: false,
+			error: "rate_limited",
+			message: RATE_LIMITED_MESSAGE,
+		});
+	});
+
+	it("Remove: the result parses and the broadcast list is empty", async () => {
+		const tab = await connect();
+		await tab.rpc("addDomain", HOST);
+		const removed = await tab.rpc("removeDomain", HOST);
+		expect(parseRemoveResult(removed)).toEqual({ ok: true, hostname: HOST, removed: true });
+		expect(tab.lastBroadcast()).toEqual([]);
 	});
 });
