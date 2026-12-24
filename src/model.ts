@@ -6,9 +6,11 @@
 // - Before EVERY model call (each step of a turn), one slot is reserved in the global
 //   daily counter. If none is left (or the counter can't be reached), the call is not
 //   made and the reply is LIMIT_MESSAGE.
-// - A model or gateway error (including any 429, such as gateway code 2045 "spend
-//   limit exceeded") also becomes LIMIT_MESSAGE. The gateway code is logged so the
-//   cases can be told apart; the error's message text is not logged.
+// - A model or gateway error also becomes LIMIT_MESSAGE. That includes the gateway's
+//   daily budget block (a 429 "Spending limit exceeded" with no numeric code) and a
+//   403 when no gateway policy allows the request. The log line keeps the category,
+//   status, any numeric gateway code (older spend-limit rules use 2045) and the
+//   gateway log id, so the cases can be told apart; the error's message text is not logged.
 import type {
 	LanguageModelV4,
 	LanguageModelV4Middleware,
