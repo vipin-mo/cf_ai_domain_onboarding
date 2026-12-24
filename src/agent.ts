@@ -54,7 +54,7 @@ import { activeToolsFor, withAnswerGuard } from "./turn";
 import { reserveModelCall } from "./usage";
 
 export { MAX_MESSAGE_CHARS };
-export const MAX_STEPS = 4; // model calls per turn, tool rounds included
+export const MAX_STEPS = 2; // model calls per turn: one tool round, then the answer (turn.ts)
 export const MAX_OUTPUT_TOKENS = 400; // per model call
 export const CONTEXT_MESSAGES = 10; // recent chat messages sent to the model
 export const TOO_LONG_MESSAGE = `Please keep messages under ${MAX_MESSAGE_CHARS.toLocaleString("en-US")} characters.`;
@@ -149,8 +149,7 @@ export class DomainAgent extends AIChatAgent<Env> {
 			// The messages so far are split to one tool call per assistant message: Workers AI
 			// refuses a message with several (a step with two calls would otherwise break the
 			// next step of the same turn).
-			// activeTools: no check or status after a plan in the same turn, and no tools at
-			// all on the last step (turn.ts).
+			// activeTools: one tool round per turn; after it, and on the last step, no tools (turn.ts).
 			prepareStep: ({ messages, stepNumber, steps }) => ({
 				instructions: systemPrompt(this.domains.list()),
 				messages: oneToolCallPerMessage(messages),
@@ -441,6 +440,7 @@ export function systemPrompt(domains: DomainRecord[]): string {
 		"When to use them:",
 		"- Use check_dns or get_status only when the user asks you to check a domain or asks about its status.",
 		"- After plan_records, don't check: the user hasn't created the records yet. Tell them to create the records shown in the card, and to ask you to check once they have.",
+		"- Use tools in one step at most per reply. After the tool results, answer the user; don't call another tool.",
 		"- Always finish with a short reply to the user.",
 		"",
 		"Rules:",

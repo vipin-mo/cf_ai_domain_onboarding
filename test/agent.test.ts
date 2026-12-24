@@ -4,7 +4,9 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { getAgentByName } from "agents";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
+import { convertArrayToReadableStream } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	CONTEXT_MESSAGES,
@@ -18,7 +20,7 @@ import {
 	oneToolCallPerMessage,
 	systemPrompt,
 } from "../src/agent";
-import { NO_ANSWER_MESSAGE, activeToolsFor } from "../src/turn";
+import { NO_ANSWER_MESSAGE, activeToolsFor, withAnswerGuard } from "../src/turn";
 import { generateVerificationToken } from "../src/dns";
 import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../src/model";
 import { AGENT_PATH } from "../src/server";
@@ -26,7 +28,7 @@ import { createSession } from "../src/session";
 import { createTools } from "../src/tools";
 import { fakeDns, type World } from "./fake-dns";
 import { blocksFor } from "../src/client/view";
-import { failingTurn, promptText, scriptedModel, textTurn, toolTurn, toolsTurn } from "./mock-model";
+import { failingTurn, promptText, scriptedModel, textThenToolTurn, textTurn, toolTurn, toolsTurn } from "./mock-model";
 
 const ORIGIN = "http://localhost:5173";
 const HOST = "shop.acme.com";
@@ -158,16 +160,17 @@ describe("a normal turn", () => {
 		expect(domain.status).toBe("pending");
 	});
 
-	it("every model call gets the output-token cap and exactly the three tools", async () => {
+	it("every model call gets the output-token cap; the first gets exactly the three tools, the second none", async () => {
 		const model = scriptedModel(toolTurn("get_status", { hostname: HOST }), textTurn("Not planned yet."));
 		agentDeps.createModel = () => model;
 		const chat = await openChat();
 		await chat.say("status of shop.acme.com?");
 		expect(model.doStreamCalls).toHaveLength(2);
+		expect(model.doStreamCalls[0]!.tools?.map((t) => t.name).sort()).toEqual(["check_dns", "get_status", "plan_records"]);
+		expect(model.doStreamCalls[1]!.tools ?? []).toEqual([]);
 		for (const call of model.doStreamCalls) {
 			expect(call.maxOutputTokens).toBe(MAX_OUTPUT_TOKENS);
 			expect(MAX_OUTPUT_TOKENS).toBe(400);
-			expect(call.tools?.map((t) => t.name).sort()).toEqual(["check_dns", "get_status", "plan_records"]);
 		}
 	});
 
@@ -333,7 +336,7 @@ describe("cost controls in a chat turn", () => {
 		const chat = await openChat();
 		await chat.say("loop forever");
 		expect(model.doStreamCalls).toHaveLength(MAX_STEPS);
-		expect(MAX_STEPS).toBe(4);
+		expect(MAX_STEPS).toBe(2);
 	});
 
 	it("daily cap (real UsageLimiter, cap 1): the second call of the turn is refused, then no calls at all", async () => {
@@ -516,42 +519,85 @@ describe("a turn checks only when asked, and always ends with text", () => {
 		model.doStreamCalls.map((call) => (call.tools ?? []).map((t) => t.name).sort());
 	const lastPart = (reply: UIMessage) => reply.parts.filter((p) => p.type !== "step-start").at(-1);
 
-	it("the Chrome sequence, from a model that ignores the rules: only the plan runs, and the turn ends with text", async () => {
+	// Llama in Chrome (after the plan-only rule) called another tool after every tool
+	// result. These scripted models replay what it did; each turn must now be exactly
+	// 2 calls, one card, no error card, and text at the end.
+	const logLines = () => {
+		const spy = vi.spyOn(console, "log");
+		return () => spy.mock.calls.map((args) => String(args[0])).filter((line) => line.includes("model_output_fixed"));
+	};
+	const errorParts = (reply: UIMessage) =>
+		reply.parts.filter((p) => p.type === "dynamic-tool" || ("state" in p && p.state === "output-error"));
+
+	it('Chrome: "Please connect" (plan, plan again, an unoffered tool, text): one plan card, 2 calls', async () => {
 		const model = scriptedModel(
 			toolTurn("plan_records", { hostname: HOST }, "c1"),
-			toolTurn("check_dns", { hostname: HOST }, "c2"),
-			toolTurn("get_status", { hostname: HOST }, "c3"),
-			toolTurn("check_dns", { hostname: HOST }, "c4"),
+			toolTurn("plan_records", { hostname: HOST }, "c2"),
+			toolTurn("set_status", { hostname: HOST, status: "validated" }, "c3"),
+			textTurn("Create the records in the card."),
 		);
 		agentDeps.createModel = () => model;
+		const logs = logLines();
 		const chat = await openChat();
-		const { reply } = await chat.say("Please connect shop.example.com");
+		const { reply } = await chat.say("Please connect shop.acme.com");
 
-		expect(toolsOffered(model)).toEqual([
-			["check_dns", "get_status", "plan_records"], // step 1: everything
-			["plan_records"], // after the plan: no check, no status
-			["plan_records"],
-			[], // last step: no tools
-		]);
-		// Nothing was checked: the domain has no last check, and only plan_records ran.
-		expect(await chat.inAgent((a) => a.domains.get(HOST)!.lastCheck)).toBeNull();
-		expect(toolParts(reply).filter((p) => p.state === "output-available").map((p) => p.type)).toEqual(["tool-plan_records"]);
+		expect(model.doStreamCalls).toHaveLength(2);
+		expect(toolsOffered(model)).toEqual([["check_dns", "get_status", "plan_records"], []]);
+		expect(blocksFor(reply).filter((b) => b.kind === "records")).toHaveLength(1);
+		expect(errorParts(reply)).toEqual([]);
+		expect(blocksFor(reply).map((b) => b.kind)).toEqual(["records", "text"]);
 		expect(lastPart(reply)).toEqual({ type: "text", text: NO_ANSWER_MESSAGE, state: "done" });
+		expect(logs().map((l) => JSON.parse(l))).toEqual([
+			{ event: "model_output_fixed", reason: "tool_not_offered", tool: "plan_records" },
+			{ event: "model_output_fixed", reason: "empty_answer" },
+		]);
 	});
 
-	it("a model that keeps calling get_status: the last step gets no tools and the reply ends with text", async () => {
+	it('Chrome: "Check now" (check_dns, then get_status, text): one check card, 2 calls', async () => {
 		const model = scriptedModel(
-			toolTurn("get_status", { hostname: HOST }, "c1"),
+			toolTurn("check_dns", { hostname: HOST }, "c1"),
 			toolTurn("get_status", { hostname: HOST }, "c2"),
-			toolTurn("get_status", { hostname: HOST }, "c3"),
-			textTurn("It isn't planned yet."),
+			textTurn("Not there yet."),
 		);
 		agentDeps.createModel = () => model;
 		const chat = await openChat();
+		await chat.inAgent((agent) => agent.domains.plan(HOST, "edge.saas-demo.example"));
+		const { reply } = await chat.say("Check shop.acme.com now");
+
+		expect(model.doStreamCalls).toHaveLength(2);
+		expect(blocksFor(reply).map((b) => b.kind)).toEqual(["check", "text"]);
+		expect(errorParts(reply)).toEqual([]);
+		expect(lastPart(reply)).toMatchObject({ type: "text" });
+	});
+
+	it("a step with text and a stray call to a tool not offered: the text stays, the call is dropped", async () => {
+		const model = scriptedModel(
+			toolTurn("get_status", { hostname: HOST }, "c1"),
+			textThenToolTurn("It isn't planned yet.", "get_status", { hostname: HOST }, "c2"),
+		);
+		agentDeps.createModel = () => model;
+		const logs = logLines();
+		const chat = await openChat();
 		const { reply } = await chat.say("status of shop.acme.com?");
-		expect(toolsOffered(model).at(-1)).toEqual([]);
-		expect(model.doStreamCalls).toHaveLength(MAX_STEPS);
+		expect(model.doStreamCalls).toHaveLength(2);
+		expect(toolParts(reply)).toHaveLength(1);
 		expect(lastPart(reply)).toMatchObject({ type: "text", text: "It isn't planned yet." });
+		expect(logs().map((l) => JSON.parse(l))).toEqual([{ event: "model_output_fixed", reason: "tool_not_offered", tool: "get_status" }]);
+	});
+
+	it("several calls in the one tool round still run", async () => {
+		const model = scriptedModel(
+			toolsTurn(
+				{ toolName: "get_status", input: { hostname: HOST }, id: "c1" },
+				{ toolName: "get_status", input: { hostname: "www.acme.com" }, id: "c2" },
+			),
+			textTurn("Neither is planned."),
+		);
+		agentDeps.createModel = () => model;
+		const chat = await openChat();
+		const { reply } = await chat.say("status of both?");
+		expect(toolParts(reply).map((p) => p.state)).toEqual(["output-available", "output-available"]);
+		expect(lastPart(reply)).toMatchObject({ type: "text", text: "Neither is planned." });
 	});
 
 	it("an empty answer gets the fixed text", async () => {
@@ -573,18 +619,67 @@ describe("a turn checks only when asked, and always ends with text", () => {
 		expect(replyText).toBe("Not there yet.");
 	});
 
-	it("activeToolsFor: the rule on its own", () => {
+	it("activeToolsFor: one tool round per turn", () => {
 		const all = ["plan_records", "check_dns", "get_status"];
-		expect(activeToolsFor(0, 4, [])).toEqual(all);
-		expect(activeToolsFor(1, 4, ["check_dns"])).toEqual(all); // e.g. "check all my domains"
-		expect(activeToolsFor(1, 4, ["plan_records"])).toEqual(["plan_records"]);
-		expect(activeToolsFor(2, 4, ["get_status", "plan_records"])).toEqual(["plan_records"]);
-		expect(activeToolsFor(3, 4, [])).toEqual([]); // last step
+		expect(activeToolsFor(0, MAX_STEPS, [])).toEqual(all);
+		expect(activeToolsFor(1, MAX_STEPS, [])).toEqual([]); // last step
+		// Even with a higher step cap, nothing after a step that ran a tool:
+		expect(activeToolsFor(1, 4, [])).toEqual(all);
+		expect(activeToolsFor(1, 4, ["check_dns"])).toEqual([]);
+		expect(activeToolsFor(2, 4, ["get_status", "get_status"])).toEqual([]);
 		expect(activeToolsFor(9, 4, [])).toEqual([]);
 	});
 
-	it("the system prompt says to check only when asked", () => {
+	// The SDK decides whether to run another step from the tool calls it saw, not from the
+	// finish reason; the guard still reports "stop" when it dropped every call, so the
+	// step's recorded reason matches what happened. Read straight from the guarded stream.
+	it("withAnswerGuard: a step whose only calls were dropped finishes as \"stop\"; a kept call stays \"tool-calls\"", async () => {
+		const finishOf = async (offered: string[]) => {
+			const guarded = withAnswerGuard(scriptedModel(toolsTurn({ toolName: "check_dns", input: { hostname: HOST }, id: "c1" })), () => {});
+			const { stream } = await guarded.doStream({
+				prompt: [],
+				tools: offered.map((name) => ({ type: "function" as const, name, inputSchema: { type: "object" } })),
+			});
+			const parts: { type: string; finishReason?: { unified: string } }[] = [];
+			for await (const part of stream as unknown as AsyncIterable<(typeof parts)[number]>) parts.push(part);
+			return { reason: parts.find((p) => p.type === "finish")?.finishReason?.unified, calls: parts.filter((p) => p.type === "tool-call").length };
+		};
+		expect(await finishOf([])).toEqual({ reason: "stop", calls: 0 });
+		expect(await finishOf(["check_dns"])).toEqual({ reason: "tool-calls", calls: 1 });
+	});
+
+	it("withAnswerGuard: a dropped call's streamed input is dropped too; an offered one passes", async () => {
+		const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+		const input = (id: string, toolName: string) => [
+			{ type: "tool-input-start" as const, id, toolName },
+			{ type: "tool-input-delta" as const, id, delta: "{}" },
+			{ type: "tool-input-end" as const, id },
+			{ type: "tool-call" as const, toolCallId: id, toolName, input: "{}" },
+		];
+		const guarded = withAnswerGuard(
+			scriptedModel({
+				stream: convertArrayToReadableStream<LanguageModelV4StreamPart>([
+					...input("a", "get_status"),
+					...input("b", "plan_records"),
+					{ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage },
+				]),
+			}),
+			() => {},
+		);
+		const { stream } = await guarded.doStream({
+			prompt: [],
+			tools: [{ type: "function", name: "plan_records", inputSchema: { type: "object" } }],
+		});
+		const ids: string[] = [];
+		for await (const part of stream as unknown as AsyncIterable<LanguageModelV4StreamPart>) {
+			if (part.type.startsWith("tool-")) ids.push(`${part.type}:${"id" in part ? part.id : (part as { toolCallId: string }).toolCallId}`);
+		}
+		expect(ids).toEqual(["tool-input-start:b", "tool-input-delta:b", "tool-input-end:b", "tool-call:b"]);
+	});
+
+	it("the system prompt says to check only when asked, and to use tools in one step at most", () => {
 		expect(systemPrompt([])).toContain("Use check_dns or get_status only when the user asks");
+		expect(systemPrompt([])).toContain("Use tools in one step at most per reply");
 	});
 });
 
@@ -784,15 +879,24 @@ describe("what the page shows for real replies", () => {
 		});
 	});
 
-	it("an invented tool becomes the fixed note, with nothing from the call", async () => {
+	it("an invented tool is dropped before the SDK sees it: nothing stored, the fixed reply instead", async () => {
 		const model = scriptedModel(toolTurn("set_status", { hostname: HOST, status: "validated" }), textTurn("Marked."));
 		agentDeps.createModel = () => model;
 		const chat = await openChat();
+		const spy = vi.spyOn(console, "log");
+		spy.mockClear();
 		const { reply } = await chat.say("mark it validated");
-		expect(reply.parts.some((part) => part.type === "dynamic-tool")).toBe(true); // what the AI SDK stores
-		const blocks = blocksFor(reply);
-		expect(blocks).toEqual([{ kind: "unknown_tool" }, { kind: "text", text: "Marked." }]);
-		expect(JSON.stringify(blocks)).not.toMatch(/set_status|validated/);
+		expect(model.doStreamCalls).toHaveLength(1); // no tool ran, so no second step
+		expect(reply.parts.filter((part) => part.type !== "step-start")).toEqual([{ type: "text", text: NO_ANSWER_MESSAGE, state: "done" }]);
+		expect(JSON.stringify(reply)).not.toMatch(/set_status|validated/);
+		// Logged as "unknown": an invented name is model text, so it isn't written to the log.
+		const logs = spy.mock.calls.map((args) => String(args[0])).filter((line) => line.includes("model_output_fixed"));
+		expect(logs.map((line) => JSON.parse(line))).toEqual([
+			expect.objectContaining({ reason: "tool_not_offered", tool: "unknown" }),
+			expect.objectContaining({ reason: "empty_answer" }),
+		]);
+		expect(logs.join("\n")).not.toContain("set_status");
+		// (The page still renders an older stored dynamic-tool part as the fixed note: client tests.)
 	});
 
 	it("a model error part way through: the cut-off text, then the error notice as its own block", async () => {

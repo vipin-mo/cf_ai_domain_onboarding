@@ -38,6 +38,17 @@ export function toolsTurn(...calls: { toolName: string; input: unknown; id: stri
 	]);
 }
 
+// A step with some text and then a tool call.
+export function textThenToolTurn(text: string, toolName: string, input: unknown, toolCallId: string): LanguageModelV4StreamResult {
+	return streamOf([
+		{ type: "text-start", id: "t1" },
+		{ type: "text-delta", id: "t1", delta: text },
+		{ type: "text-end", id: "t1" },
+		{ type: "tool-call", toolCallId, toolName, input: JSON.stringify(input) },
+		{ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage: USAGE },
+	]);
+}
+
 // A turn whose stream fails part way (after some text).
 export function failingTurn(error: unknown): LanguageModelV4StreamResult {
 	return streamOf([
