@@ -46,9 +46,9 @@
 		"MODEL_ID": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		"DAILY_MODEL_CALL_CAP": "300",
 		"SAAS_CNAME_TARGET": "edge.saas-demo.example",
-		// Comma-separated origins allowed to open the WebSocket.
-		// The workers.dev origin is added at the deploy step, once the URL is known.
-		"ALLOWED_ORIGINS": "http://localhost:5173"
+		// Comma-separated origins allowed to start a session and open the WebSocket
+		// (exact match): the deployed site and the local dev server.
+		"ALLOWED_ORIGINS": "https://cf-ai-domain-onboarding.vipin-818.workers.dev,http://localhost:5173"
 	},
 
 	// Workers Logs. Our logs hold hostnames and outcomes only (see src/log.ts).

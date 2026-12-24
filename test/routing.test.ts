@@ -5,7 +5,8 @@ import { AGENT_PATH, handleRequest } from "../src/server";
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, createSession, nowSeconds } from "../src/session";
 
 const BASE = "https://example.com";
-const ORIGIN = "http://localhost:5173"; // the value of ALLOWED_ORIGINS in wrangler.jsonc
+const ORIGIN = "http://localhost:5173"; // the dev server, in ALLOWED_ORIGINS (wrangler.jsonc)
+const DEPLOYED = "https://cf-ai-domain-onboarding.vipin-818.workers.dev"; // the live site, also in ALLOWED_ORIGINS
 
 // A real session signed with the test secret; returns what a browser would send back.
 async function login(now?: number) {
@@ -238,6 +239,26 @@ describe(`${AGENT_PATH} checks Origin`, () => {
 		const response = await exports.default.fetch(socket(AGENT_PATH, { origin: ORIGIN, cookie: a.cookie }));
 		expect(response.status).toBe(101);
 		await agentNameOf(response);
+	});
+
+	it("accepts the deployed site's origin (the real wrangler.jsonc value, two origins)", async () => {
+		const a = await login();
+		const response = await exports.default.fetch(socket(AGENT_PATH, { origin: DEPLOYED, cookie: a.cookie }));
+		expect(response.status).toBe(101);
+		await agentNameOf(response);
+		expect((await exports.default.fetch(post("/api/session", { origin: DEPLOYED }))).status).toBe(204);
+	});
+
+	it.each([
+		["the deployed host over http", DEPLOYED.replace("https:", "http:")],
+		["the deployed host as a prefix of another site", `${DEPLOYED}.evil.example`],
+		["both allowed origins as one value", `${DEPLOYED},${ORIGIN}`],
+		["another workers.dev site", "https://cf-ai-domain-onboarding.someone-else.workers.dev"],
+	])("refuses a look-alike of the deployed origin: %s", async (_label, origin) => {
+		const a = await login();
+		const response = await exports.default.fetch(socket(AGENT_PATH, { origin, cookie: a.cookie }));
+		expect(response.status).toBe(403);
+		expect((await exports.default.fetch(post("/api/session", { origin }))).status).toBe(403);
 	});
 
 	it("refuses an HTTP request with another site's Origin", async () => {
