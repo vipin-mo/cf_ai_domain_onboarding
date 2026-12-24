@@ -52,6 +52,6 @@
 		"ALLOWED_ORIGINS": "https://cf-ai-domain-onboarding.vipin-818.workers.dev"
 	},
 
-	// Workers Logs. Our logs hold hostnames and outcomes only (see src/log.ts).
+	// Workers Logs. Our logs hold hostnames and outcomes only (see logEvent in src/model.ts).
 	"observability": { "enabled": true }
 }
