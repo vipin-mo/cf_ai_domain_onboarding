@@ -65,7 +65,10 @@ async function handleAgent(request: Request, env: Env): Promise<Response> {
 	// The browser gets a new session from POST /api/session and reconnects.
 	if (!session) return empty(401);
 
-	const agent = await getAgentByName(env.DomainAgent, session.id);
+	// The session's fixed expiry goes to the agent so no re-check outlives the session.
+	const agent = await getAgentByName(env.DomainAgent, session.id, {
+		props: { sessionExpiresAt: session.expiresAt * 1000 },
+	});
 	// The agent doesn't need the cookie, so it isn't passed on.
 	const headers = new Headers(request.headers);
 	headers.delete("cookie");

@@ -11,8 +11,16 @@
 // version of the chat history. A chat request from it only adds new user messages;
 // earlier messages come from storage, so a forged assistant message or tool result
 // never reaches the model.
+//
+// The Domains panel uses four callables: addDomain, checkNow, removeDomain, listDomains.
+// They run the same code as the chat tools (tools.ts); none of them can set status.
+// checkNow is limited to MANUAL_CHECKS_PER_MINUTE per session (this agent is the session).
+//
+// Automatic re-checks (rechecks.ts) make no model calls. All planned domains share one
+// SDK schedule (one alarm), due at the earliest domain's next re-check.
 import type { LanguageModelV4 } from "@ai-sdk/provider";
 import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
+import { callable } from "agents";
 import {
 	convertToModelMessages,
 	isStepCount,
@@ -25,9 +33,21 @@ import {
 	type UIMessage,
 } from "ai";
 import type { DnsOptions } from "./dns";
-import { DomainStore, type DomainRecord } from "./domains";
+import { DomainStore, type CheckOutcome, type DomainRecord, type DomainStatus } from "./domains";
+import { validateHostname } from "./hostname";
 import { LIMIT_MESSAGE, createGatewayModel, limitedModel, logEvent } from "./model";
-import { createTools } from "./tools";
+import { RecheckStore, type Recheck } from "./rechecks";
+import {
+	checkRecords,
+	createTools,
+	planRecords,
+	recordsFor,
+	type CheckOutput,
+	type DnsRecordToCreate,
+	type PlanOutput,
+	type ToolDeps,
+	type ToolFailure,
+} from "./tools";
 import { reserveModelCall } from "./usage";
 
 export const MAX_MESSAGE_CHARS = 2000;
@@ -35,6 +55,21 @@ export const MAX_STEPS = 4; // model calls per turn, tool rounds included
 export const MAX_OUTPUT_TOKENS = 400; // per model call
 export const CONTEXT_MESSAGES = 10; // recent chat messages sent to the model
 export const TOO_LONG_MESSAGE = `Please keep messages under ${MAX_MESSAGE_CHARS.toLocaleString("en-US")} characters.`;
+export const MANUAL_CHECKS_PER_MINUTE = 6;
+export const RATE_LIMITED_MESSAGE = "Too many checks in a short time. Please wait a minute and try again.";
+export const RECHECK_CALLBACK = "runDueRechecks";
+
+// What the Domains panel gets for each domain, built field by field.
+export interface DomainView {
+	hostname: string;
+	status: DomainStatus;
+	records: DnsRecordToCreate[];
+	lastCheck: { outcome: CheckOutcome; cname: string; txt: string; at: number } | null;
+	autoRecheck: { attempts: number; nextAt: number } | null; // null: stopped or never started
+}
+
+export type CheckNowOutput = CheckOutput | { ok: false; error: "rate_limited"; message: string };
+export type RemoveOutput = { ok: true; hostname: string; removed: boolean } | ToolFailure;
 
 // The outside world the agent talks to. Production uses these defaults; tests replace
 // them (a mocked model, a fake DNS) because tests run in the same isolate as the agent.
@@ -54,6 +89,20 @@ export class DomainAgent extends AIChatAgent<Env> {
 	get domains(): DomainStore {
 		this.#store ??= new DomainStore(this.ctx.storage.sql);
 		return this.#store;
+	}
+
+	#rechecks?: RecheckStore;
+	get rechecks(): RecheckStore {
+		this.#rechecks ??= new RecheckStore(this.ctx.storage.sql);
+		return this.#rechecks;
+	}
+
+	// server.ts passes the verified session's expiry (ms) as props. The SDK hands props
+	// to onStart when the agent first starts, which for a new agent is always a request
+	// through server.ts. It's stored once: no re-check is scheduled after it.
+	onStart(props?: unknown): void {
+		const expiresAt = (props as { sessionExpiresAt?: unknown } | undefined)?.sessionExpiresAt;
+		if (typeof expiresAt === "number") this.rechecks.rememberSessionExpiry(expiresAt);
 	}
 
 	shouldConnectionBeReadonly(): boolean {
@@ -82,12 +131,7 @@ export class DomainAgent extends AIChatAgent<Env> {
 			return textReply(LIMIT_MESSAGE);
 		}
 
-		const tools = createTools({
-			store: this.domains,
-			cnameTarget: this.env.SAAS_CNAME_TARGET,
-			dns: agentDeps.dns,
-			log: logEvent,
-		});
+		const tools = createTools(this.toolDeps());
 		const result = streamText({
 			model: limitedModel(model, {
 				reserve: () => agentDeps.reserveModelCall(this.env),
@@ -107,6 +151,173 @@ export class DomainAgent extends AIChatAgent<Env> {
 		});
 		return result.toUIMessageStreamResponse();
 	}
+
+	// ---- The Domains panel (callables over the readonly WebSocket) ----
+	// Arguments come from the browser as JSON, so anything that isn't a string is treated
+	// as an empty hostname (refused by validation).
+
+	@callable()
+	async addDomain(hostname: unknown): Promise<PlanOutput> {
+		return planRecords(this.toolDeps(), asText(hostname));
+	}
+
+	@callable()
+	async checkNow(hostname: unknown): Promise<CheckNowOutput> {
+		if (!this.takeManualCheckSlot(Date.now())) {
+			logEvent({ event: "check_now_refused", reason: "rate_limit" });
+			return { ok: false, error: "rate_limited", message: RATE_LIMITED_MESSAGE };
+		}
+		return checkRecords(this.toolDeps(), asText(hostname));
+	}
+
+	@callable()
+	async removeDomain(hostname: unknown): Promise<RemoveOutput> {
+		const valid = validateHostname(asText(hostname));
+		if (!valid.ok) return { ok: false, error: "invalid_hostname", reason: valid.error, message: valid.message };
+		const removed = this.domains.remove(valid.hostname);
+		this.rechecks.stop(valid.hostname); // whatever plan it belonged to
+		await this.syncSchedule();
+		this.broadcastDomains();
+		logEvent({ event: "remove_domain", hostname: valid.hostname, removed });
+		return { ok: true, hostname: valid.hostname, removed };
+	}
+
+	@callable()
+	listDomains(): DomainView[] {
+		return this.domains.list().map((domain) => {
+			const recheck = this.rechecks.get(domain.hostname);
+			return {
+				hostname: domain.hostname,
+				status: domain.status,
+				records: recordsFor(domain),
+				lastCheck: domain.lastCheck && {
+					outcome: domain.lastCheck.outcome,
+					cname: domain.lastCheck.cname,
+					txt: domain.lastCheck.txt,
+					at: domain.lastCheck.at,
+				},
+				autoRecheck:
+					recheck && recheck.token === domain.token ? { attempts: recheck.attempts, nextAt: recheck.nextAt } : null,
+			};
+		});
+	}
+
+	// ---- Automatic re-checks ----
+
+	// The SDK calls this when the schedule is due (by name; it is not a callable).
+	async runDueRechecks(): Promise<void> {
+		for (const recheck of this.rechecks.due(Date.now())) {
+			try {
+				await this.recheckOne(recheck);
+			} catch {
+				// Never let an error stop the other domains or make the SDK retry the batch.
+				logEvent({ event: "recheck", hostname: recheck.hostname, outcome: "error" });
+				this.rechecks.recordAttempt(recheck.hostname, recheck.token, Date.now());
+			}
+		}
+		await this.syncSchedule();
+		this.broadcastDomains();
+	}
+
+	private async recheckOne(recheck: Recheck): Promise<void> {
+		const { hostname, token } = recheck;
+		const domain = this.domains.get(hostname);
+		if (!domain || domain.token !== token || domain.status === "validated") {
+			this.rechecks.stop(hostname, token);
+			return;
+		}
+		// The same path as every check: the store checks with its stored values and
+		// accepts the result only if the plan is unchanged when the lookups finish.
+		const result = await this.domains.checkAndRecord(hostname, agentDeps.dns);
+		if (!result.recorded && (result.reason === "unknown_domain" || result.reason === "plan_changed")) {
+			// Removed or re-planned while the lookups ran: stop this plan's re-checks only.
+			// (recordAttempt's token check would also leave the new plan alone; this branch
+			// makes it explicit and logs why.)
+			this.rechecks.stop(hostname, token);
+			logEvent({ event: "recheck", hostname, outcome: "not_recorded", reason: result.reason });
+			return;
+		}
+		if (result.recorded && result.domain.status === "validated") {
+			this.rechecks.stop(hostname, token);
+			logEvent({ event: "recheck", hostname, outcome: "validated", attempt: recheck.attempts + 1 });
+			return;
+		}
+		const nextAt = this.rechecks.recordAttempt(hostname, token, Date.now());
+		logEvent({
+			event: "recheck",
+			hostname,
+			outcome: result.recorded ? result.domain.lastCheck!.outcome : "not_recorded",
+			attempt: recheck.attempts + 1,
+			nextAt: nextAt ?? "stopped",
+		});
+	}
+
+	// Keeps at most one re-check schedule: due at the earliest domain's next re-check,
+	// or none. Calls are chained so two changes at once can't create two schedules.
+	#syncing: Promise<void> = Promise.resolve();
+	private syncSchedule(): Promise<void> {
+		this.#syncing = this.#syncing.then(
+			() => this.#syncScheduleNow(),
+			() => this.#syncScheduleNow(),
+		);
+		return this.#syncing;
+	}
+
+	async #syncScheduleNow(): Promise<void> {
+		const earliest = this.rechecks.earliest();
+		const existing = (await this.listSchedules()).filter((schedule) => schedule.callback === RECHECK_CALLBACK);
+		const upToDate = earliest !== null && existing.length === 1 && existing[0]!.time * 1000 === earliest;
+		if (upToDate) return;
+		for (const schedule of existing) await this.cancelSchedule(schedule.id);
+		if (earliest !== null) await this.schedule(new Date(earliest), RECHECK_CALLBACK);
+	}
+
+	private broadcastDomains(): void {
+		this.broadcast(JSON.stringify({ type: "domains", domains: this.listDomains() }));
+	}
+
+	// ---- Shared by the chat tools and the callables ----
+
+	private toolDeps(): ToolDeps {
+		return {
+			store: this.domains,
+			cnameTarget: this.env.SAAS_CNAME_TARGET,
+			dns: agentDeps.dns,
+			log: logEvent,
+			onPlanned: async (domain, created) => {
+				// Only a new plan starts re-checks; asking again for an existing plan changes nothing.
+				if (!created) return;
+				this.rechecks.start(domain.hostname, domain.token, Date.now());
+				await this.syncSchedule();
+				this.broadcastDomains();
+			},
+			onChecked: async (domain) => {
+				// A passing check (chat or Check now) ends re-checks. A failing manual check
+				// doesn't extend or restart them.
+				if (domain.status === "validated") {
+					this.rechecks.stop(domain.hostname, domain.token);
+					await this.syncSchedule();
+				}
+				this.broadcastDomains();
+			},
+		};
+	}
+
+	// At most MANUAL_CHECKS_PER_MINUTE Check now calls in any 60 seconds, counted in this
+	// agent's SQLite. Exact (one Durable Object per session), unlike the edge rate limiters.
+	private takeManualCheckSlot(now: number): boolean {
+		const sql = this.ctx.storage.sql;
+		sql.exec("CREATE TABLE IF NOT EXISTS manual_checks (at INTEGER NOT NULL)");
+		sql.exec("DELETE FROM manual_checks WHERE at <= ?", now - 60_000);
+		const count = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM manual_checks").one().n;
+		if (count >= MANUAL_CHECKS_PER_MINUTE) return false;
+		sql.exec("INSERT INTO manual_checks (at) VALUES (?)", now);
+		return true;
+	}
+}
+
+function asText(value: unknown): string {
+	return typeof value === "string" ? value : "";
 }
 
 function textReply(text: string): Response {
