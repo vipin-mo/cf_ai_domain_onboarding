@@ -93,7 +93,9 @@ export class DomainAgent extends AIChatAgent<Env> {
 				reserve: () => agentDeps.reserveModelCall(this.env),
 				log: logEvent,
 			}),
-			system: systemPrompt(this.domains.list()),
+			// Built before every model call, not once per turn: check_dns can change a
+			// domain's status in the middle of a turn, and the next call must see the new one.
+			prepareStep: () => ({ instructions: systemPrompt(this.domains.list()) }),
 			messages: await modelContext(this.messages, tools),
 			tools,
 			stopWhen: isStepCount(MAX_STEPS),
