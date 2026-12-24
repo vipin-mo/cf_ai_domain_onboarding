@@ -1,10 +1,10 @@
-// Browser entry point. Step 2 placeholder; the chat UI arrives in step 9.
-import { StrictMode } from "react";
+// Browser entry point.
+//
+// No <StrictMode>: in development it mounts components twice, which would open,
+// close and reopen the agent WebSocket on every load. The close is ignored
+// (connection.ts), but one socket per page is easier to follow in DevTools.
 import { createRoot } from "react-dom/client";
+import { App } from "./App";
+import "./styles.css";
 
-createRoot(document.getElementById("root")!).render(
-	<StrictMode>
-		<h1>Custom hostname onboarding</h1>
-		<p>Coming soon.</p>
-	</StrictMode>,
-);
+createRoot(document.getElementById("root")!).render(<App />);

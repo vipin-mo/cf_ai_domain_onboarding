@@ -1,0 +1,156 @@
+/* Plain styles: readable, no framework. */
+:root {
+	font-family: system-ui, sans-serif;
+	line-height: 1.45;
+	color: #1d1d1f;
+	background: #f6f6f7;
+}
+body {
+	margin: 0;
+}
+main {
+	max-width: 1100px;
+	margin: 0 auto;
+	padding: 1.5rem;
+}
+h1 {
+	margin: 0 0 0.25rem;
+}
+h2 {
+	margin: 0 0 0.75rem;
+	font-size: 1.1rem;
+}
+.muted {
+	color: #6b6b70;
+}
+.layout {
+	display: grid;
+	grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+	gap: 1.25rem;
+	margin-top: 1rem;
+}
+@media (max-width: 800px) {
+	.layout {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+section {
+	background: #fff;
+	border: 1px solid #e3e3e6;
+	border-radius: 8px;
+	padding: 1rem;
+}
+.messages {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	max-height: 60vh;
+	overflow-y: auto;
+	margin-bottom: 0.75rem;
+}
+.msg {
+	padding: 0.5rem 0.75rem;
+	border-radius: 8px;
+}
+.msg-user {
+	background: #e8f0fe;
+	align-self: flex-end;
+	max-width: 85%;
+}
+.msg-assistant {
+	background: #f3f3f5;
+}
+/* Model and user text: shown as plain text, line breaks kept, long tokens wrapped. */
+.text {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	margin: 0.25rem 0;
+}
+.card {
+	border: 1px solid #e3e3e6;
+	border-radius: 8px;
+	padding: 0.5rem 0.75rem;
+	margin: 0.5rem 0;
+	background: #fff;
+	list-style: none;
+}
+.card p {
+	margin: 0.25rem 0;
+}
+.records {
+	border-collapse: collapse;
+	width: 100%;
+	font-size: 0.9rem;
+}
+.records th,
+.records td {
+	text-align: left;
+	padding: 0.25rem 0.4rem;
+	border-bottom: 1px solid #eee;
+	vertical-align: top;
+}
+code {
+	overflow-wrap: anywhere;
+	user-select: all;
+}
+.outcomes {
+	margin: 0.25rem 0;
+	padding-left: 1.25rem;
+}
+.badge {
+	display: inline-block;
+	padding: 0 0.5rem;
+	border-radius: 999px;
+	font-size: 0.8rem;
+	font-weight: 600;
+}
+.badge-pending {
+	background: #fff4d6;
+	color: #7a5600;
+}
+.badge-validated {
+	background: #dcf5e3;
+	color: #0f6b2c;
+}
+.notice {
+	padding: 0.5rem 0.75rem;
+	border-radius: 6px;
+	margin: 0.5rem 0;
+}
+.notice-info {
+	background: #eef2f7;
+}
+.notice-warning {
+	background: #fff4d6;
+}
+.notice-error {
+	background: #fde7e7;
+}
+.chat-input textarea {
+	width: 100%;
+	box-sizing: border-box;
+	font: inherit;
+}
+.actions {
+	display: flex;
+	gap: 0.5rem;
+	align-items: center;
+	justify-content: flex-end;
+	margin-top: 0.4rem;
+}
+.add {
+	display: flex;
+	gap: 0.5rem;
+}
+.add input {
+	flex: 1;
+	font: inherit;
+}
+.domain-list {
+	padding: 0;
+	margin: 0.5rem 0 0;
+}
+button.small {
+	font-size: 0.75rem;
+	padding: 0 0.4rem;
+}
