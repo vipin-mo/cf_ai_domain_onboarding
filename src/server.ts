@@ -8,19 +8,11 @@
 // Which agent a request reaches comes only from the verified session cookie, never
 // from the URL or a header. The SDK's routeAgentRequest isn't used: it picks the
 // Durable Object from the URL and would expose every Durable Object binding.
-import { AIChatAgent } from "@cloudflare/ai-chat";
 import { getAgentByName } from "agents";
 import { createSession, readSecret, verifySession } from "./session";
 
-// The chat agent: one Durable Object per visitor, named after the session id. Filled in from step 7.
-export class DomainAgent extends AIChatAgent<Env> {
-	async onChatMessage() {
-		// Placeholder: makes no model call.
-		return new Response("The assistant is not built yet.");
-	}
-}
-
 // The Durable Object classes must be exported from the entry point.
+export { DomainAgent } from "./agent";
 export { UsageLimiter } from "./usage";
 
 export const AGENT_PATH = "/agents/session";
