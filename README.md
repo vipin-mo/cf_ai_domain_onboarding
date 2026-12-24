@@ -84,6 +84,8 @@ You need Node.js (developed with Node 26), a Cloudflare account, and an AI Gatew
 
 ```sh
 npm ci
+# Recent npm versions may warn that workerd's install script was skipped. That's harmless:
+# the tests, the dev server and the build all work without it.
 npx wrangler login
 
 # .dev.vars (git-ignored): a new random session secret, and the dev server's origin.
