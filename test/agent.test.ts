@@ -2,8 +2,7 @@
 // Worker, the real DomainAgent Durable Object and its database. Only the outside
 // world is replaced (through agentDeps): a scripted model and a fake DNS.
 import { runInDurableObject } from "cloudflare:test";
-import { env, exports } from "cloudflare:workers";
-import { getAgentByName } from "agents";
+import { env } from "cloudflare:workers";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { convertArrayToReadableStream } from "ai/test";
@@ -23,14 +22,12 @@ import {
 import { NO_ANSWER_MESSAGE, activeToolsFor, withAnswerGuard } from "../src/turn";
 import { generateVerificationToken } from "../src/dns";
 import { LIMIT_MESSAGE, MODEL_ERROR_MESSAGE } from "../src/model";
-import { AGENT_PATH } from "../src/server";
-import { createSession } from "../src/session";
 import { createTools } from "../src/tools";
 import { fakeDns, type World } from "./fake-dns";
 import { blocksFor } from "../src/client/view";
 import { failingTurn, promptText, scriptedModel, textThenToolTurn, textTurn, toolTurn, toolsTurn } from "./mock-model";
+import { openChat, textOf, toolParts, userMessage } from "./chat";
 
-const ORIGIN = "http://localhost:5173";
 const HOST = "shop.acme.com";
 
 const original = { ...agentDeps };
@@ -48,90 +45,6 @@ beforeEach(() => {
 afterEach(() => {
 	Object.assign(agentDeps, original);
 });
-
-type Chunk = { type: string; [key: string]: unknown };
-
-// A browser tab: a session cookie and an open WebSocket to its own agent.
-async function openChat() {
-	const { session, setCookie } = await createSession(env.SESSION_SECRET);
-	const response = await exports.default.fetch(
-		new Request(`https://example.com${AGENT_PATH}`, {
-			headers: { upgrade: "websocket", origin: ORIGIN, cookie: setCookie.split(";")[0]! },
-		}),
-	);
-	expect(response.status).toBe(101);
-	const ws = response.webSocket!;
-	ws.accept();
-	const frames: Record<string, unknown>[] = [];
-	ws.addEventListener("message", (event) => frames.push(JSON.parse(String(event.data))));
-
-	const agent = () => getAgentByName(env.DomainAgent, session.id);
-	const inAgent = async <R>(fn: (agent: DomainAgent) => R | Promise<R>) =>
-		runInDurableObject(await agent(), (instance: DomainAgent) => fn(instance));
-	const stored = () => inAgent((instance) => structuredClone(instance.messages));
-
-	// Sends a chat request with the given messages and waits until the reply is done.
-	async function request(messages: unknown[]) {
-		const id = crypto.randomUUID();
-		const start = frames.length;
-		ws.send(
-			JSON.stringify({
-				type: "cf_agent_use_chat_request",
-				id,
-				init: { method: "POST", body: JSON.stringify({ messages, trigger: "submit-message" }) },
-			}),
-		);
-		await vi.waitFor(
-			() => {
-				if (!frames.slice(start).some((f) => f.type === "cf_agent_use_chat_response" && f.id === id && f.done)) {
-					throw new Error("reply not finished");
-				}
-			},
-			{ timeout: 5_000, interval: 10 },
-		);
-		const chunks = frames
-			.slice(start)
-			.filter((f) => f.type === "cf_agent_use_chat_response" && f.id === id && typeof f.body === "string" && f.body)
-			.map((f) => {
-				try {
-					return JSON.parse(f.body as string) as Chunk;
-				} catch {
-					return { type: "raw-text", text: f.body } as Chunk;
-				}
-			});
-		const history = await stored();
-		const reply = history.at(-1)!;
-		expect(reply.role).toBe("assistant");
-		return { chunks, reply, replyText: textOf(reply), history };
-	}
-
-	// What the real client does: the stored history plus one new user message.
-	async function say(text: string) {
-		return request([...(await stored()), userMessage(text)]);
-	}
-
-	return { session, ws, say, request, stored, inAgent };
-}
-
-function userMessage(text: string, id: string = crypto.randomUUID()): UIMessage {
-	return { id, role: "user", parts: [{ type: "text", text }] };
-}
-
-function textOf(message: UIMessage): string {
-	return message.parts
-		.filter((part) => part.type === "text")
-		.map((part) => (part as { text: string }).text)
-		.join("");
-}
-
-function toolParts(message: UIMessage) {
-	return message.parts.filter((part) => part.type.startsWith("tool-")) as unknown as {
-		type: string;
-		state: string;
-		input: unknown;
-		output: Record<string, unknown>;
-	}[];
-}
 
 describe("a normal turn", () => {
 	it("plans the records; the records reach the UI from the tool output, never from the model", async () => {
