@@ -48,9 +48,10 @@ import {
 	type ToolDeps,
 	type ToolFailure,
 } from "./tools";
+import { MAX_MESSAGE_CHARS } from "./shared";
 import { reserveModelCall } from "./usage";
 
-export const MAX_MESSAGE_CHARS = 2000;
+export { MAX_MESSAGE_CHARS };
 export const MAX_STEPS = 4; // model calls per turn, tool rounds included
 export const MAX_OUTPUT_TOKENS = 400; // per model call
 export const CONTEXT_MESSAGES = 10; // recent chat messages sent to the model

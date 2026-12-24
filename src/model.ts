@@ -19,9 +19,9 @@ import type {
 } from "@ai-sdk/provider";
 import { createAI } from "agents/models/ai-sdk";
 import { wrapLanguageModel } from "ai";
+import { LIMIT_MESSAGE } from "./shared";
 
-export const LIMIT_MESSAGE =
-	"Demo limit reached for now. DNS checks still work in the panel; try the chat again later.";
+export { LIMIT_MESSAGE };
 
 export type LogEvent = Record<string, string | number | boolean | null>;
 export type Log = (event: LogEvent) => void;
