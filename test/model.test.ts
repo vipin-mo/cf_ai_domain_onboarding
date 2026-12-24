@@ -138,6 +138,21 @@ describe("model and gateway errors become LIMIT_MESSAGE", () => {
 		expect(env.AI.run).toHaveBeenCalledTimes(1); // createAI doesn't retry on its own either
 	});
 
+	// The bodies AI Gateway's docs give for a Policies budget block (429, no numeric code)
+	// and for a request no policy allows (403). Both are logged by status, without a code.
+	it.each([
+		[429, "rate-limit", { success: false, error: { message: "Spending limit exceeded", bucket: "b1", spent: 1000.42, limit: 1000 } }],
+		[403, "auth", { success: false, error: { message: "Access denied by policy" } }],
+	])("a gateway policy refusal (%i) also gives LIMIT_MESSAGE", async (status, category, body) => {
+		vi.mocked(env.AI.run).mockResolvedValue(
+			new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }) as never,
+		);
+		const { wrapped, logs } = setup(createGatewayModel(env));
+		expect(await run(wrapped)).toBe(LIMIT_MESSAGE);
+		expect(env.AI.run).toHaveBeenCalledTimes(1);
+		expect(logs).toEqual([{ event: "model_error", during: "start", category, status, gatewayCode: null, logId: null }]);
+	});
+
 	it("an error part in the middle of the stream ends the reply with LIMIT_MESSAGE", async () => {
 		const model = scriptedModel(failingTurn(new Error('{"code": 2045}')));
 		const { wrapped, logs } = setup(model);
