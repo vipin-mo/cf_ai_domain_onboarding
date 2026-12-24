@@ -3,8 +3,9 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { checkDns, type CheckResult, type DohFetch } from "../src/dns";
+import { checkDns, type CheckResult } from "../src/dns";
 import { DomainStore, MAX_DOMAINS, type DomainRecord, type DomainStatus } from "../src/domains";
+import { fakeDns, type World } from "./fake-dns";
 
 const TARGET = "edge.saas-demo.example";
 const A = "shop.acme.com";
@@ -18,29 +19,6 @@ function withStore<R>(fn: (store: DomainStore, sql: SqlStorage) => R | Promise<R
 	return runInDurableObject(agentStub(name), (_instance, state) => fn(new DomainStore(state.storage.sql), state.storage.sql));
 }
 
-// A fake DNS: for each hostname, an optional CNAME value, an optional TXT value at
-// _saas-verify.<hostname>, or SERVFAIL. Unknown names exist but have no records.
-type World = Record<string, { cname?: string; txt?: string; servfail?: boolean }>;
-function fakeDns(world: World, onQuery?: () => void): DohFetch {
-	return async (request) => {
-		onQuery?.();
-		const url = new URL(request.url);
-		const name = url.searchParams.get("name")!;
-		const type = url.searchParams.get("type")!;
-		const entry = world[name.replace(/^_saas-verify\./, "")];
-		const json = (body: unknown) =>
-			new Response(JSON.stringify(body), { headers: { "content-type": "application/dns-json" } });
-		if (entry?.servfail) return json({ Status: 2 });
-		const data =
-			type === "CNAME" && entry?.cname
-				? `${entry.cname}.`
-				: type === "TXT" && name.startsWith("_saas-verify.") && entry?.txt
-					? `"${entry.txt}"`
-					: null;
-		if (data === null) return json({ Status: 0 });
-		return json({ Status: 0, Answer: [{ name, type: type === "CNAME" ? 5 : 16, TTL: 60, data }] });
-	};
-}
 // The records the user was told to create, all present.
 const correctRecords = (d: DomainRecord): World => ({
 	[d.hostname]: { cname: d.cnameTarget, txt: `saas-verify=${d.token}` },
