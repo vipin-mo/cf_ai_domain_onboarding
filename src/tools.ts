@@ -13,7 +13,7 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { TOKEN_PREFIX, checkApex, verificationName, type DnsOptions, type RecordOutcome } from "./dns";
-import { MAX_DOMAINS, type CheckOutcome, type DomainStatus, type DomainStore } from "./domains";
+import { MAX_DOMAINS, type CheckOutcome, type DomainRecord, type DomainStatus, type DomainStore } from "./domains";
 import { HOSTNAME_ERROR_MESSAGES, validateHostname, type HostnameError } from "./hostname";
 import type { Log } from "./model";
 
@@ -22,6 +22,10 @@ export interface ToolDeps {
 	cnameTarget: string; // SAAS_CNAME_TARGET
 	dns?: DnsOptions; // tests pass a fake DNS; production uses the real fetch
 	log: Log;
+	// Told about every successful plan and every recorded check (the agent starts or
+	// stops automatic re-checks and updates the Domains panel). They can't change status.
+	onPlanned?: (domain: DomainRecord, created: boolean) => Promise<void>;
+	onChecked?: (domain: DomainRecord) => Promise<void>;
 }
 
 export interface DnsRecordToCreate {
@@ -119,16 +123,16 @@ export async function planRecords(deps: ToolDeps, input: string): Promise<PlanOu
 	if (!planned.ok) return failure(planned.reason, TOOL_MESSAGES[planned.reason]);
 	const domain = planned.domain;
 	deps.log({ event: "plan_records", hostname, outcome: planned.created ? "created" : "existing" });
-	return {
-		ok: true,
-		hostname: domain.hostname,
-		status: domain.status,
-		created: planned.created,
-		records: [
-			{ type: "CNAME", name: domain.hostname, value: domain.cnameTarget },
-			{ type: "TXT", name: verificationName(domain.hostname), value: `${TOKEN_PREFIX}${domain.token}` },
-		],
-	};
+	await deps.onPlanned?.(domain, planned.created);
+	return { ok: true, hostname: domain.hostname, status: domain.status, created: planned.created, records: recordsFor(domain) };
+}
+
+// The two records the user must create for a planned domain (shown in the UI only).
+export function recordsFor(domain: DomainRecord): DnsRecordToCreate[] {
+	return [
+		{ type: "CNAME", name: domain.hostname, value: domain.cnameTarget },
+		{ type: "TXT", name: verificationName(domain.hostname), value: `${TOKEN_PREFIX}${domain.token}` },
+	];
 }
 
 export async function checkRecords(deps: ToolDeps, input: string): Promise<CheckOutput> {
@@ -143,6 +147,7 @@ export async function checkRecords(deps: ToolDeps, input: string): Promise<Check
 	const { domain } = recorded;
 	const last = domain.lastCheck!; // just recorded
 	deps.log({ event: "check_dns", hostname: domain.hostname, outcome: last.outcome, status: domain.status });
+	await deps.onChecked?.(domain);
 	return { ok: true, hostname: domain.hostname, status: domain.status, outcome: last.outcome, cname: last.cname, txt: last.txt };
 }
 
