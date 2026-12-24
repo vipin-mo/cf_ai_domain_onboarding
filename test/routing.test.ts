@@ -1,12 +1,14 @@
 // Routing and session tests through the real Worker and the real agent Durable Object.
+/// <reference types="vite/client" />
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { AGENT_PATH, handleRequest } from "../src/server";
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, createSession, nowSeconds } from "../src/session";
 
 const BASE = "https://example.com";
-const ORIGIN = "http://localhost:5173"; // the dev server, in ALLOWED_ORIGINS (wrangler.jsonc)
-const DEPLOYED = "https://cf-ai-domain-onboarding.vipin-818.workers.dev"; // the live site, also in ALLOWED_ORIGINS
+// Tests run with ALLOWED_ORIGINS pinned in vitest.config.ts to both origins, as in local dev.
+const ORIGIN = "http://localhost:5173"; // the dev server (.dev.vars locally, not in production)
+const DEPLOYED = "https://cf-ai-domain-onboarding.vipin-818.workers.dev"; // the live site (wrangler.jsonc)
 
 // A real session signed with the test secret; returns what a browser would send back.
 async function login(now?: number) {
@@ -241,7 +243,7 @@ describe(`${AGENT_PATH} checks Origin`, () => {
 		await agentNameOf(response);
 	});
 
-	it("accepts the deployed site's origin (the real wrangler.jsonc value, two origins)", async () => {
+	it("accepts the deployed site's origin (with two origins in the list)", async () => {
 		const a = await login();
 		const response = await exports.default.fetch(socket(AGENT_PATH, { origin: DEPLOYED, cookie: a.cookie }));
 		expect(response.status).toBe(101);
@@ -301,5 +303,21 @@ describe("every other path is 404, even with a valid session", () => {
 		const a = await login();
 		const response = await exports.default.fetch(socket(`/agents/domain-agent/${a.id}`, { origin: ORIGIN, cookie: a.cookie }));
 		expect(response.status).toBe(404);
+	});
+});
+
+// The files themselves, read at transform time (?raw), since workerd can't read the disk.
+describe("which origins each environment allows", () => {
+	const wranglerConfig = import.meta.glob<string>("../wrangler.jsonc", { query: "?raw", import: "default", eager: true })["../wrangler.jsonc"]!;
+	const devVarsExample = import.meta.glob<string>("../.dev.vars.example", { query: "?raw", import: "default", eager: true })["../.dev.vars.example"]!;
+
+	it("production (wrangler.jsonc) allows only the deployed site", () => {
+		const values = [...wranglerConfig.matchAll(/"ALLOWED_ORIGINS":\s*"([^"]*)"/g)].map((match) => match[1]);
+		expect(values).toEqual([DEPLOYED]);
+		expect(wranglerConfig).not.toMatch(/"ALLOWED_ORIGINS":\s*"[^"]*localhost/);
+	});
+
+	it("local dev (.dev.vars.example) adds the dev server", () => {
+		expect(devVarsExample).toMatch(/^ALLOWED_ORIGINS=http:\/\/localhost:5173$/m);
 	});
 });

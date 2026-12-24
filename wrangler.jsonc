@@ -47,8 +47,9 @@
 		"DAILY_MODEL_CALL_CAP": "300",
 		"SAAS_CNAME_TARGET": "edge.saas-demo.example",
 		// Comma-separated origins allowed to start a session and open the WebSocket
-		// (exact match): the deployed site and the local dev server.
-		"ALLOWED_ORIGINS": "https://cf-ai-domain-onboarding.vipin-818.workers.dev,http://localhost:5173"
+		// (exact match). Production allows only the deployed site. In local dev, .dev.vars
+		// replaces this value with http://localhost:5173 (see .dev.vars.example).
+		"ALLOWED_ORIGINS": "https://cf-ai-domain-onboarding.vipin-818.workers.dev"
 	},
 
 	// Workers Logs. Our logs hold hostnames and outcomes only (see src/log.ts).

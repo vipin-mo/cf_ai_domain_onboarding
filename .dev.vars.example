@@ -1,4 +1,7 @@
 # Copy the variable names below into .dev.vars (git-ignored). Never commit real values.
-# Generate the local secret without printing it:
-#   printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 32)" > .dev.vars
+# Generate the local file without printing the secret:
+#   printf 'SESSION_SECRET=%s\nALLOWED_ORIGINS=http://localhost:5173\n' "$(openssl rand -base64 32)" > .dev.vars
 SESSION_SECRET=
+# Local dev only: the Vite dev server's origin. Production allows only the deployed
+# site (wrangler.jsonc); values here override it while running `npm run dev`.
+ALLOWED_ORIGINS=http://localhost:5173
